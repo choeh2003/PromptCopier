@@ -81,6 +81,42 @@ class MainActivity : Activity() {
         note("불러온 글을 [보관하기]로 저장하면 원본 글이 지워져도 프롬프트와 이미지가 남아요.")
         button("보관함 열기") { startActivity(Intent(this, LibraryActivity::class.java)) }
 
+        header("내 이미지 저장소 (Cloudflare R2)")
+        note("설정해 두면 보관할 때 이미지를 내 R2에도 올리고, 복사되는 프롬프트의 이미지 주소를 내 주소로 바꿔줘요. 원본이 지워져도 채팅에서 이미지가 계속 보여요.\n키는 이 폰의 앱 안에만 저장돼요.")
+        fun field(hint: String, key: String, secret: Boolean = false) = EditText(this).apply {
+            this.hint = hint
+            setSingleLine()
+            setText(R2.raw(this@MainActivity, key))
+            textSize = 14f
+            if (secret) inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }.also { col.addView(it) }
+        val accBox = field("계정 ID 또는 S3 엔드포인트 주소", "host")
+        val bucketBox = field("버킷 이름", "bucket")
+        val akBox = field("Access Key ID", "ak")
+        val skBox = field("Secret Access Key", "sk", secret = true)
+        val pubBox = field("공개 주소 (https://pub-….r2.dev)", "public")
+        val autoBox = android.widget.CheckBox(this).apply {
+            text = "보관할 때 자동으로 올리기"
+            isChecked = getSharedPreferences("r2", MODE_PRIVATE).getBoolean("auto", true)
+            setOnCheckedChangeListener { _, on -> R2.setAutoUpload(this@MainActivity, on) }
+        }
+        col.addView(autoBox)
+        button("저장 + 연결 테스트") {
+            R2.saveConfig(this, accBox.text.toString(), akBox.text.toString(), skBox.text.toString(),
+                bucketBox.text.toString(), pubBox.text.toString())
+            Toast.makeText(this, "테스트 중…", Toast.LENGTH_SHORT).show()
+            Thread {
+                val err = R2.test(this)
+                runOnUiThread {
+                    android.app.AlertDialog.Builder(this)
+                        .setTitle(if (err == null) "✅ 연결 성공" else "연결 실패")
+                        .setMessage(err ?: "이제 보관하기를 누르면 내 R2에도 올라가요.\n이미 보관한 글은 보관함에서 열고 [내 R2에 올리기]를 누르세요.")
+                        .setPositiveButton("확인", null)
+                        .show()
+                }
+            }.start()
+        }
+
         header("이미지 + 상황 코드 목록")
         button("이미지 목록 열기") {
             val u = testUrl.text.toString().trim()

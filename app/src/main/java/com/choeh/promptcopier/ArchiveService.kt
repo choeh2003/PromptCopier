@@ -25,6 +25,8 @@ class ArchiveService : Service() {
         ) : Job()
 
         data class Retry(val id: String, val title: String, val referer: String) : Job()
+
+        data class Upload(val id: String, val title: String) : Job()
     }
 
     /** Lets an open screen show progress. Called on a background thread. */
@@ -86,16 +88,26 @@ class ArchiveService : Service() {
                     this, job.url, job.title, job.category, job.prompt, job.items,
                     { Web.fetchBytes(this, it, job.url) }
                 ) { d, n -> tick(job.url, "보관 중 · $title", d, n) }
-                finished(job.url, title, r)
+                val id = Archive.findByUrl(this, job.url)?.id
+                val up = if (id != null && R2.autoUpload(this)) uploadNow(id, job.url, title) else null
+                finished(job.url, title, r, up)
             }
             is Job.Retry -> {
                 val r = Archive.retryFailed(this, job.id, { Web.fetchBytes(this, it, job.referer) }) { d, n ->
                     tick(job.id, "다시 받는 중 · ${job.title}", d, n)
                 }
-                finished(job.id, job.title, r)
+                val up = if (R2.autoUpload(this)) uploadNow(job.id, job.id, job.title) else null
+                finished(job.id, job.title, r, up)
+            }
+            is Job.Upload -> {
+                val up = uploadNow(job.id, job.id, job.title)
+                finished(job.id, job.title, null, up)
             }
         }
     }
+
+    private fun uploadNow(id: String, key: String, title: String): Archive.SaveResult =
+        Archive.upload(this, id) { d, n -> tick(key, "내 R2에 올리는 중 · $title", d, n) }
 
     private var lastTick = 0L
 
@@ -108,11 +120,18 @@ class ArchiveService : Service() {
         listener?.progress(key, done, total)
     }
 
-    private fun finished(key: String, title: String, r: Archive.SaveResult) {
+    private fun finished(key: String, title: String, r: Archive.SaveResult?, up: Archive.SaveResult?) {
         val text = buildString {
-            append("이미지 ${r.ok}개 저장")
-            if (r.absent > 0) append(" · 원본에 없는 조합 ${r.absent}개 제외")
-            if (r.failed > 0) append(" · 못 받음 ${r.failed}개 (보관함에서 다시 받기)")
+            if (r != null) {
+                append("이미지 ${r.ok}개 저장")
+                if (r.absent > 0) append(" · 원본에 없는 조합 ${r.absent}개 제외")
+                if (r.failed > 0) append(" · 못 받음 ${r.failed}개 (보관함에서 다시 받기)")
+            }
+            if (up != null) {
+                if (isNotEmpty()) append(" · ")
+                append("R2 업로드 ${up.ok}개")
+                if (up.failed > 0) append(" (실패 ${up.failed}개)")
+            }
         }
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, LibraryActivity::class.java), PendingIntent.FLAG_IMMUTABLE
@@ -127,7 +146,7 @@ class ArchiveService : Service() {
                 .setAutoCancel(true)
                 .build()
         )
-        listener?.finished(key, r)
+        listener?.finished(key, r ?: up ?: Archive.SaveResult(0, 0, 0))
     }
 
     private fun progressNotif(text: String, done: Int, total: Int): Notification =

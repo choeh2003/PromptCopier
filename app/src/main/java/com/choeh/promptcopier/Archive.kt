@@ -5,6 +5,7 @@ import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -25,8 +26,14 @@ object Archive {
         val time: Long,
         val items: List<GalleryActivity.Item>,   // images that exist (saved or still to retry)
         val failed: Int,                          // could not be downloaded yet
-        val absent: Int                           // combinations the original never had
-    )
+        val absent: Int,                          // combinations the original never had
+        val r2Base: String,                       // where the images were re-uploaded ("" = not yet)
+        val r2Hosts: Map<String, String>,         // original host → sub-folder under r2Base
+        val uploaded: Int,
+        val toUpload: Int                         // saved images not yet in the person's R2
+    ) {
+        val size: Long get() = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
 
     data class SaveResult(val ok: Int, val absent: Int, val failed: Int)
 
@@ -60,6 +67,8 @@ object Archive {
         val items = ArrayList<GalleryActivity.Item>()
         var failed = 0
         var absent = 0
+        var uploaded = 0
+        var toUpload = 0
         for (k in 0 until arr.length()) {
             val x = arr.getJSONObject(k)
             val status = x.optString("status", if (x.optString("file").isNotEmpty()) "ok" else "fail")
@@ -69,6 +78,7 @@ object Archive {
             val orig = x.optString("orig")
             val has = local != null && local.exists()
             if (!has) failed++
+            else if (x.optBoolean("up")) uploaded++ else toUpload++
             items.add(
                 GalleryActivity.Item(
                     if (has) Uri.fromFile(local).toString() else orig,
@@ -76,9 +86,13 @@ object Archive {
                 )
             )
         }
+        val r2 = o.optJSONObject("r2")
+        val hosts = LinkedHashMap<String, String>()
+        r2?.optJSONObject("hosts")?.let { h -> h.keys().forEach { k -> hosts[k] = h.optString(k) } }
         return Entry(
             dir.name, dir, o.optString("url"), o.optString("title"), o.optString("category"),
-            o.optString("prompt"), o.optLong("time"), items, failed, absent
+            o.optString("prompt"), o.optLong("time"), items, failed, absent,
+            r2?.optString("base") ?: "", hosts, uploaded, toUpload
         )
     }
 
@@ -188,6 +202,81 @@ object Archive {
         } catch (e: Exception) {
             null
         }
+
+    // ---- re-upload to the person's own R2 ----
+
+    /** The prompt with the original image links pointed at the person's own copies. */
+    fun chatPrompt(e: Entry): String = rewrite(e.prompt, e)
+
+    fun rewrite(text: String, e: Entry): String {
+        if (e.r2Base.isEmpty()) return text
+        var p = text
+        for ((host, seg) in e.r2Hosts) {
+            val target = e.r2Base + if (seg.isEmpty()) "" else "/$seg"
+            p = p.replace(Regex("https?://" + Regex.escape(host) + "(?=/)"), target)
+        }
+        return p
+    }
+
+    fun totalBytes(c: Context): Long = root(c).walkTopDown().filter { it.isFile }.sumOf { it.length() }
+
+    /** Uploads saved images that are not in R2 yet, keeping the original folder layout. Blocking. */
+    fun upload(c: Context, id: String, progress: (Int, Int) -> Unit): SaveResult {
+        val cfg = R2.config(c) ?: return SaveResult(0, 0, 0)
+        val dir = File(root(c), id)
+        val o = readMeta(dir) ?: return SaveResult(0, 0, 0)
+        val arr = o.optJSONArray("items") ?: JSONArray()
+        val folder = "c" + sha1(o.optString("url")).take(10)
+
+        val hosts = LinkedHashMap<String, String>()
+        for (k in 0 until arr.length()) {
+            val h = try { URL(arr.getJSONObject(k).optString("orig")).host } catch (e: Exception) { null } ?: continue
+            if (h !in hosts) hosts[h] = ""
+        }
+        if (hosts.size > 1) hosts.keys.toList().forEachIndexed { i, h -> hosts[h] = "h${i + 1}" }
+
+        val todo = (0 until arr.length()).filter {
+            val x = arr.getJSONObject(it)
+            x.optString("file").isNotEmpty() && !x.optBoolean("up") && File(dir, x.optString("file")).exists()
+        }
+        val pool = Executors.newFixedThreadPool(4)
+        val done = AtomicInteger()
+        val ok = AtomicInteger()
+        for (k in todo) {
+            pool.execute {
+                val x = arr.getJSONObject(k)
+                try {
+                    val u = URL(x.optString("orig"))
+                    val seg = hosts[u.host] ?: ""
+                    val path = Uri.decode(u.path.trimStart('/'))
+                    val key = listOf(folder, seg, path).filter { it.isNotEmpty() }.joinToString("/")
+                    val f = File(dir, x.optString("file"))
+                    R2.put(cfg, key, f.readBytes(), mimeOf(f.extension, x.optBoolean("video")))
+                    synchronized(arr) { x.put("up", true) }
+                    ok.incrementAndGet()
+                } catch (_: Exception) {
+                }
+                progress(done.incrementAndGet(), todo.size)
+            }
+        }
+        pool.shutdown()
+        pool.awaitTermination(6, TimeUnit.HOURS)
+
+        val h = JSONObject()
+        hosts.forEach { (k, v) -> h.put(k, v) }
+        o.put("r2", JSONObject().put("base", cfg.publicBase + "/" + folder).put("hosts", h))
+        writeMeta(dir, o)
+        return SaveResult(ok.get(), 0, todo.size - ok.get())
+    }
+
+    private fun mimeOf(ext: String, video: Boolean) = when (ext.lowercase()) {
+        "jpg", "jpeg" -> "image/jpeg"; "png" -> "image/png"; "gif" -> "image/gif"; "webp" -> "image/webp"
+        "avif" -> "image/avif"; "mp4" -> "video/mp4"; "webm" -> "video/webm"
+        else -> if (video) "video/mp4" else "application/octet-stream"
+    }
+
+    private fun sha1(s: String) =
+        java.security.MessageDigest.getInstance("SHA-1").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
 
     fun update(c: Context, id: String, title: String? = null, category: String? = null) {
         val dir = File(root(c), id)

@@ -97,8 +97,11 @@ class LibraryActivity : Activity() {
             })
             return
         }
+        val mb = Archive.totalBytes(this) / (1024.0 * 1024.0)
         list.addView(TextView(this).apply {
-            text = "눌러서 열기 · 길게 눌러서 제목/카테고리 바꾸기, 삭제 · 카테고리 버튼을 길게 누르면 이름 바꾸기"
+            text = "보관함 용량 %.1f MB".format(mb) +
+                (if (R2.config(this@LibraryActivity) != null) " · R2 무료 10GB 중 %.1f%%".format(mb / 10240.0 * 100) else "") +
+                "\n눌러서 열기 · 길게 눌러서 제목/카테고리 바꾸기, 삭제 · 카테고리 버튼을 길게 누르면 이름 바꾸기"
             textSize = 12f
             setPadding(dp(6), 0, dp(6), dp(8))
         })
@@ -130,7 +133,12 @@ class LibraryActivity : Activity() {
         texts.addView(TextView(this).apply {
             val cat = if (e.category.isBlank()) "" else "[${e.category}] "
             val fail = if (e.failed > 0) " · ⚠ 못 받음 ${e.failed}" else ""
-            text = "$cat${DateFormat.format("yyyy.M.d HH:mm", e.time)} · 이미지 ${saved}개$fail"
+            val cloud = when {
+                e.uploaded > 0 && e.toUpload == 0 -> " · ☁ R2"
+                e.uploaded > 0 -> " · ☁ 일부"
+                else -> ""
+            }
+            text = "$cat${DateFormat.format("yyyy.M.d HH:mm", e.time)} · 이미지 ${saved}개$fail$cloud"
             textSize = 12f
         })
         row.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))

@@ -327,12 +327,24 @@ class GalleryActivity : Activity() {
     }
 
     private fun usePrompt(full: String) {
-        val text = PromptTrim.apply(this, full)
+        var text = PromptTrim.apply(this, full)
+        val mine = Archive.findByUrl(this, pageUrl)?.takeIf { it.r2Base.isNotEmpty() }
+        if (mine != null) text = Archive.rewrite(text, mine)
         prompt = text
         Store.copyOwn(this, text)
         Store.addHistory(this, pageUrl, text)
-        promptStatus.text = "프롬프트 ${text.length}자 복사됨 ✅"
+        promptStatus.text = "프롬프트 ${text.length}자 복사됨 ✅" + if (mine != null) "\n🔗 이미지 주소는 내 R2 링크로" else ""
         promptText.text = text
+    }
+
+    /** After a save + upload finished: switch the prompt shown/copied to the person's own links. */
+    private fun applyMyLinks() {
+        val mine = Archive.findByUrl(this, pageUrl)?.takeIf { it.r2Base.isNotEmpty() } ?: return
+        if (prompt.isBlank()) return
+        prompt = Archive.rewrite(prompt, mine)
+        Store.copyOwn(this, prompt)
+        promptText.text = prompt
+        promptStatus.text = "프롬프트 ${prompt.length}자 복사됨 ✅\n🔗 이미지 주소는 내 R2 링크로"
     }
 
     /** Fallback when the output format has no image links: images placed in the post itself. */
@@ -531,16 +543,29 @@ class GalleryActivity : Activity() {
         pageTitle = e.title
         urlBox.setText(e.url)
         loginBtn.visibility = View.GONE
-        prompt = e.prompt
-        promptText.text = e.prompt
-        promptStatus.text = "📦 보관함 · ${e.title.ifBlank { "프롬프트" }} (${e.prompt.length}자)"
+        prompt = Archive.chatPrompt(e)
+        promptText.text = prompt
+        promptStatus.text = "📦 보관함 · ${e.title.ifBlank { "프롬프트" }} (${prompt.length}자)" +
+            if (e.r2Base.isNotEmpty()) "\n🔗 이미지 주소는 내 R2 링크로 (원본이 지워져도 채팅에서 보여요)" else ""
         if (e.items.isEmpty()) { items = emptyList(); grid.removeAllViews(); info.text = "📦 보관함 · 이미지 없음" }
         else show(e.items, "📦 보관함")
-        if (e.failed > 0) {
-            retryBtn.text = "못 받은 이미지 ${e.failed}개 다시 받기"
-            retryBtn.setOnClickListener { retryArchive(e.id) }
-            retryBtn.visibility = View.VISIBLE
-        } else retryBtn.visibility = View.GONE
+        when {
+            e.failed > 0 -> {
+                retryBtn.text = "못 받은 이미지 ${e.failed}개 다시 받기"
+                retryBtn.setOnClickListener { retryArchive(e.id) }
+                retryBtn.visibility = View.VISIBLE
+            }
+            e.toUpload > 0 && R2.config(this) != null -> {
+                retryBtn.text = "☁ 내 R2에 올리기 (${e.toUpload}개) — 원본이 지워져도 채팅에서 보이게"
+                retryBtn.setOnClickListener {
+                    retryBtn.visibility = View.GONE
+                    ArchiveService.enqueue(this, ArchiveService.Job.Upload(e.id, e.title.ifBlank { "글" }))
+                    info.text = "내 R2에 올리는 중… (알림창에서 진행 상황 확인)"
+                }
+                retryBtn.visibility = View.VISIBLE
+            }
+            else -> retryBtn.visibility = View.GONE
+        }
     }
 
     private fun archiveTitle(): String {
@@ -599,6 +624,7 @@ class GalleryActivity : Activity() {
             main.post {
                 if (key == currentSavedId) { openSaved(key); return@post }
                 if (key != pageUrl) return@post
+                applyMyLinks()
                 info.text = buildString {
                     append("📦 보관함에 저장했어요 · 이미지 ${result.ok}개")
                     if (result.absent > 0) append(" · 원본에 없는 조합 ${result.absent}개 제외")

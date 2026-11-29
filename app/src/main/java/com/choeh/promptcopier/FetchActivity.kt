@@ -140,7 +140,8 @@ class FetchActivity : Activity() {
 
     private fun done(url: String, r: Extracted) {
         if (finished) return
-        val text = PromptTrim.apply(this, r.text)
+        var text = PromptTrim.apply(this, r.text)
+        Archive.findByUrl(this, url)?.takeIf { it.r2Base.isNotEmpty() }?.let { text = Archive.rewrite(text, it) }
         Store.copyOwn(this, text)
         Store.addHistory(this, url, text)
         toast("복사 완료 · ${text.length}자" + if (text.length < r.text.length) " (프롬프트만)" else "")
