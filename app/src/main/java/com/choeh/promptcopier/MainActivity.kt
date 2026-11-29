@@ -95,6 +95,17 @@ class MainActivity : Activity() {
         val akBox = field("Access Key ID", "ak")
         val skBox = field("Secret Access Key", "sk", secret = true)
         val pubBox = field("공개 주소 (https://pub-….r2.dev)", "public")
+        // Keep what was typed even if the person leaves to copy the next key.
+        val r2Boxes = listOf(accBox, bucketBox, akBox, skBox, pubBox)
+        val autosave = object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                R2.saveConfig(this@MainActivity, accBox.text.toString(), akBox.text.toString(), skBox.text.toString(),
+                    bucketBox.text.toString(), pubBox.text.toString())
+            }
+        }
+        r2Boxes.forEach { it.addTextChangedListener(autosave) }
         val autoBox = android.widget.CheckBox(this).apply {
             text = "보관할 때 자동으로 올리기"
             isChecked = getSharedPreferences("r2", MODE_PRIVATE).getBoolean("auto", true)
@@ -145,6 +156,15 @@ class MainActivity : Activity() {
         val endBox = EditText(this).apply { hint = "끝 단어 (예: 출력 양식)"; setSingleLine(); setText(Store.endMark(this@MainActivity)) }
         col.addView(startBox)
         col.addView(endBox)
+        val markSave = object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                Store.setMarks(this@MainActivity, startBox.text.toString(), endBox.text.toString())
+            }
+        }
+        startBox.addTextChangedListener(markSave)
+        endBox.addTextChangedListener(markSave)
         button("시작/끝 단어 저장") {
             Store.setMarks(this, startBox.text.toString(), endBox.text.toString())
             Toast.makeText(this, "저장했어요", Toast.LENGTH_SHORT).show()
