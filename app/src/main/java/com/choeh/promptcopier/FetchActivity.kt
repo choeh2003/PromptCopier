@@ -135,8 +135,10 @@ class FetchActivity : Activity() {
             done(url, plain)
             return
         }
-        toast("사이트가 앱 접속을 막았어요. 열리는 화면에서 페이지가 보이면 뒤로 가기 후 📋을 다시 눌러주세요")
-        startActivity(Intent(this, LoginActivity::class.java).putExtra("url", url))
+        toast("사이트가 막았어요. 열리는 화면에서 로그인한 뒤 뒤로 가기 → 📋을 다시 눌러주세요")
+        val host = try { java.net.URL(url).host } catch (e: Exception) { "" }
+        val target = if (host.endsWith("arca.live")) "https://arca.live/u/login" else url
+        startActivity(Intent(this, LoginActivity::class.java).putExtra("url", target))
         close()
     }
 

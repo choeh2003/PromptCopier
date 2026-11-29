@@ -20,7 +20,7 @@ import android.view.WindowManager
 import android.widget.TextView
 import kotlin.math.abs
 
-/** Keeps a small floating tab on the screen edge. Tap = copy prompt from the copied link. Long-press = open the app. */
+/** Keeps a small floating tab on the screen edge. Tap = copy prompt from the copied link. Long-press = image list. */
 class BubbleService : Service() {
     private lateinit var wm: WindowManager
     private var bubble: View? = null
@@ -58,7 +58,7 @@ class BubbleService : Service() {
         val n = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_launcher)
             .setContentTitle("프롬프트 복사기 실행 중")
-            .setContentText("링크 복사 후 화면 옆 버튼을 누르세요")
+            .setContentText("탭: 프롬프트 복사 · 길게: 이미지 목록")
             .setContentIntent(openApp)
             .addAction(Notification.Action.Builder(null, "끄기", stop).build())
             .setOngoing(true)
@@ -141,7 +141,7 @@ class BubbleService : Service() {
                         Store.setBubbleLeft(this, toLeft)
                         Store.setBubbleY(this, lp.y)
                     } else if (e.action == MotionEvent.ACTION_UP) {
-                        if (System.currentTimeMillis() - downTime > 600) openApp() else copyFromClipboard()
+                        if (System.currentTimeMillis() - downTime > 600) openGallery() else copyFromClipboard()
                     }
                 }
             }
@@ -158,6 +158,10 @@ class BubbleService : Service() {
             Intent(this, FetchActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
         )
+    }
+
+    private fun openGallery() {
+        startActivity(Intent(this, GalleryActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
     private fun openApp() {

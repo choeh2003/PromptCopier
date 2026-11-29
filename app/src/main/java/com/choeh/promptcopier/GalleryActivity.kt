@@ -1,0 +1,425 @@
+package com.choeh.promptcopier
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Typeface
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.util.LruCache
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONObject
+import org.json.JSONTokener
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
+
+/** Paste a link → shows every image in the post with the text (situation code) written next to it. */
+class GalleryActivity : Activity() {
+    data class Item(val src: String, val label: String, val video: Boolean)
+
+    private val main = Handler(Looper.getMainLooper())
+    private val pool = Executors.newFixedThreadPool(4)
+    private val cache = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap) = value.byteCount
+    }
+
+    private lateinit var urlBox: EditText
+    private lateinit var info: TextView
+    private lateinit var grid: LinearLayout
+    private lateinit var loginBtn: Button
+    private lateinit var web: WebView
+    private var items: List<Item> = emptyList()
+    private var pageUrl = ""
+    private var token = 0
+    private var scheduled = false
+    private var triedClipboard = false
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        title = "이미지 목록"
+
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(6), dp(8), 0) }
+        urlBox = EditText(this).apply {
+            hint = "글 링크 붙여넣기"
+            setSingleLine()
+            imeOptions = EditorInfo.IME_ACTION_GO
+            setOnEditorActionListener { _, _, _ -> loadFromBox(); true }
+        }
+        bar.addView(urlBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bar.addView(Button(this).apply { text = "불러오기"; setOnClickListener { loadFromBox() } })
+        root.addView(bar)
+
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), 0, dp(8), 0) }
+        fun action(t: String, f: () -> Unit) = Button(this).apply { text = t; textSize = 13f; setOnClickListener { f() } }
+            .also { actions.addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
+        action("코드 전체 복사") { copyAll(false) }
+        action("코드+주소 복사") { copyAll(true) }
+        action("전부 저장") { saveAll() }
+        root.addView(actions)
+
+        info = TextView(this).apply { setPadding(dp(12), dp(4), dp(12), dp(4)); textSize = 13f }
+        root.addView(info)
+        loginBtn = Button(this).apply {
+            text = "이 사이트에 로그인하기"
+            visibility = View.GONE
+            setOnClickListener {
+                startActivity(Intent(this@GalleryActivity, LoginActivity::class.java).putExtra("url", loginUrlFor(pageUrl)))
+            }
+        }
+        root.addView(loginBtn)
+
+        grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(6), 0, dp(6), dp(24)) }
+        root.addView(ScrollView(this).apply { addView(grid) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        web = WebView(this)
+        Web.setup(web, this)
+        web.alpha = 0f
+        web.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                if (url == null || url == "about:blank" || scheduled) return
+                scheduled = true
+                val t = token
+                main.postDelayed({ extract(t, 1) }, 2500)
+            }
+        }
+        root.addView(web, LinearLayout.LayoutParams(dp(2), dp(2)))
+        setContentView(root)
+
+        val shared = if (intent?.action == Intent.ACTION_SEND) intent.getStringExtra(Intent.EXTRA_TEXT) else intent?.getStringExtra("url")
+        Extractor.findUrl(shared)?.let { triedClipboard = true; urlBox.setText(it); load(it) }
+        if (pageUrl.isEmpty()) info.text = "링크를 복사해 두고 이 화면을 열면 자동으로 불러와요."
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus || triedClipboard) return
+        triedClipboard = true
+        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = cm.primaryClip
+        val text = if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(this)?.toString() else null
+        Extractor.findUrl(text)?.let { urlBox.setText(it); load(it) }
+    }
+
+    override fun onRestart() {
+        super.onRestart()
+        // Coming back from the login screen: try again.
+        if (pageUrl.isNotEmpty() && items.isEmpty()) load(pageUrl)
+    }
+
+    private fun loadFromBox() {
+        val u = Extractor.findUrl(urlBox.text.toString()) ?: urlBox.text.toString().trim().let {
+            if (it.isEmpty()) return else "https://$it"
+        }
+        load(u)
+    }
+
+    private fun load(url: String) {
+        pageUrl = url
+        token++
+        scheduled = false
+        items = emptyList()
+        grid.removeAllViews()
+        loginBtn.visibility = View.GONE
+        info.text = "불러오는 중…"
+        web.stopLoading()
+        web.loadUrl(url)
+        val t = token
+        main.postDelayed({ if (t == token && !scheduled) { scheduled = true; extract(t, 1) } }, 20000)
+    }
+
+    private fun loginUrlFor(url: String): String {
+        val host = try { URL(url).host } catch (e: Exception) { "" }
+        return if (host.endsWith("arca.live")) "https://arca.live/u/login" else url
+    }
+
+    private fun extract(t: Int, tries: Int) {
+        if (t != token || isFinishing) return
+        web.evaluateJavascript(JS) { raw ->
+            if (t != token) return@evaluateJavascript
+            val o = try { JSONObject(JSONTokener(raw).nextValue() as String) } catch (e: Exception) { null }
+            if (o == null) {
+                info.text = "페이지를 읽지 못했어요"
+                return@evaluateJavascript
+            }
+            val list = o.optJSONArray("items")
+            val found = (0 until (list?.length() ?: 0)).map {
+                val x = list!!.getJSONObject(it)
+                Item(x.optString("src"), x.optString("label"), x.optBoolean("video"))
+            }
+            when {
+                o.optBoolean("blocked") && tries < 5 -> main.postDelayed({ extract(t, tries + 1) }, 2500)
+                o.optBoolean("blocked") -> {
+                    info.text = "사이트가 막았어요. 로그인이 필요할 수 있어요. 로그인 후 돌아오면 다시 불러와요."
+                    loginBtn.visibility = View.VISIBLE
+                }
+                found.isEmpty() && tries < 3 -> main.postDelayed({ extract(t, tries + 1) }, 2500)
+                found.isEmpty() -> { info.text = "이미지를 찾지 못했어요" }
+                else -> show(found)
+            }
+            Unit
+        }
+    }
+
+    private fun show(list: List<Item>) {
+        items = list
+        val labeled = list.count { it.label.isNotBlank() }
+        info.text = "이미지 ${list.size}개 · 코드 있는 것 ${labeled}개   (눌러서 복사/저장)"
+        grid.removeAllViews()
+        var row: LinearLayout? = null
+        list.forEachIndexed { i, item ->
+            if (i % 2 == 0) {
+                row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                grid.addView(row)
+            }
+            row!!.addView(cell(i, item), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(4), dp(4), dp(4), dp(4))
+            })
+        }
+        if (list.size % 2 == 1) row?.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+    }
+
+    private fun cell(i: Int, item: Item): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0x115B4BDB)
+            setPadding(dp(4), dp(4), dp(4), dp(6))
+        }
+        val img = ImageView(this).apply {
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            minimumHeight = dp(120)
+            setBackgroundColor(0x11000000)
+        }
+        box.addView(img, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val label = TextView(this).apply {
+            text = "#${i + 1}  " + item.label.ifBlank { "(코드 없음)" } + if (item.video) "  ▶영상" else ""
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.START
+            setPadding(dp(2), dp(4), dp(2), 0)
+        }
+        box.addView(label)
+        box.setOnClickListener { options(i, item) }
+        loadThumb(item, img)
+        return box
+    }
+
+    private fun loadThumb(item: Item, iv: ImageView) {
+        cache.get(item.src)?.let { iv.setImageBitmap(it); return }
+        if (item.video) return
+        val t = token
+        pool.execute {
+            val bmp = try {
+                val bytes = fetchBytes(item.src).first
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                var sample = 1
+                while (bounds.outWidth / (sample * 2) >= 480) sample *= 2
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+            } catch (e: Exception) {
+                null
+            }
+            if (bmp != null) cache.put(item.src, bmp)
+            main.post { if (t == token && bmp != null) iv.setImageBitmap(bmp) }
+        }
+    }
+
+    private fun fetchBytes(src: String): Pair<ByteArray, String?> {
+        val c = URL(src).openConnection() as HttpURLConnection
+        c.connectTimeout = 15000
+        c.readTimeout = 30000
+        c.setRequestProperty("User-Agent", Web.userAgent(this))
+        c.setRequestProperty("Referer", pageUrl)
+        Web.cookiesFor(src)?.let { if (it.isNotBlank()) c.setRequestProperty("Cookie", it) }
+        if (c.responseCode >= 400) throw Exception("HTTP ${c.responseCode}")
+        val type = c.contentType
+        val bytes = c.inputStream.use { it.readBytes() }
+        c.disconnect()
+        return bytes to type
+    }
+
+    private fun options(i: Int, item: Item) {
+        val choices = arrayOf("코드 복사", "이미지 주소 복사", "코드+주소 복사", "갤러리에 저장")
+        AlertDialog.Builder(this)
+            .setTitle("#${i + 1}  ${item.label.ifBlank { "(코드 없음)" }}")
+            .setItems(choices) { _, which ->
+                when (which) {
+                    0 -> copy(item.label.ifBlank { "" }, "코드")
+                    1 -> copy(item.src, "주소")
+                    2 -> copy("${item.label}: ${item.src}", "코드+주소")
+                    3 -> save(listOf(i to item))
+                }
+            }
+            .show()
+    }
+
+    private fun copy(text: String, what: String) {
+        if (text.isBlank()) { toast("복사할 $what 가 없어요"); return }
+        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(what, text))
+        toast("$what 복사했어요")
+    }
+
+    private fun copyAll(withUrl: Boolean) {
+        if (items.isEmpty()) { toast("먼저 링크를 불러와 주세요"); return }
+        val text = items.mapIndexed { i, it ->
+            val code = it.label.ifBlank { "#${i + 1}" }
+            if (withUrl) "$code: ${it.src}" else code
+        }.joinToString("\n")
+        copy(text, if (withUrl) "코드+주소 목록" else "코드 목록")
+    }
+
+    private fun saveAll() {
+        if (items.isEmpty()) { toast("먼저 링크를 불러와 주세요"); return }
+        save(items.mapIndexed { i, it -> i to it })
+    }
+
+    private fun save(list: List<Pair<Int, Item>>) {
+        if (Build.VERSION.SDK_INT < 29) { toast("안드로이드 10 이상에서만 저장할 수 있어요"); return }
+        toast("저장 중… (${list.size}개)")
+        pool.execute {
+            var ok = 0
+            for ((i, item) in list) {
+                try {
+                    val (bytes, type) = fetchBytes(item.src)
+                    val mime = type?.substringBefore(';')?.trim()?.takeIf { it.contains('/') }
+                        ?: if (item.video) "video/mp4" else "image/png"
+                    val isVideo = mime.startsWith("video")
+                    val ext = mime.substringAfter('/').replace("jpeg", "jpg").take(4)
+                    val base = item.label.ifBlank { "image" }.replace(Regex("""[\\/:*?"<>|\s]+"""), "_").take(40)
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, "%03d_%s.%s".format(i + 1, base, ext))
+                        put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                        put(
+                            MediaStore.MediaColumns.RELATIVE_PATH,
+                            (if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES) + "/PromptCopier"
+                        )
+                    }
+                    val collection = if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    val uri = contentResolver.insert(collection, values) ?: continue
+                    contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ok++
+                } catch (_: Exception) {
+                }
+            }
+            main.post { toast("${ok}개 저장했어요 (사진첩 › PromptCopier)") }
+        }
+    }
+
+    private fun toast(m: String) = Toast.makeText(applicationContext, m, Toast.LENGTH_SHORT).show()
+
+    override fun onDestroy() {
+        token++
+        main.removeCallbacksAndMessages(null)
+        pool.shutdownNow()
+        web.destroy()
+        super.onDestroy()
+    }
+
+    companion object {
+        /** Collects every image/video in the post body, with the text written right before (or next to) it. */
+        private val JS = """
+(function(){
+  var bodyText = document.body ? (document.body.innerText || '') : '';
+  var blocked = bodyText.length < 1500 && /Error HTTP \d{3}|Unavailable For Legal Reasons|Just a moment|Checking your browser|Access denied|Attention Required/i.test(bodyText);
+  var root = document.querySelector('.article-content') || document.querySelector('.article-body') ||
+             document.querySelector('.fr-view') || document.querySelector('article') || document.querySelector('main') || document.body;
+  if (!root) return JSON.stringify({blocked: blocked, items: []});
+  function clean(t){ return (t || '').replace(/\s+/g, ' ').trim(); }
+  function hasMedia(n){ return n.nodeType === 1 && (/^(IMG|VIDEO)$/.test(n.tagName) || (n.querySelector && n.querySelector('img,video'))); }
+  function textOf(n){
+    if (n.nodeType === 3) return n.textContent;
+    if (n.nodeType !== 1) return '';
+    var c = n.cloneNode(true);
+    c.querySelectorAll('img,video,script,style').forEach(function(x){ x.remove(); });
+    return c.innerText || c.textContent || '';
+  }
+  function prevInline(el){
+    var t = '', n = el.previousSibling;
+    while (n) {
+      if (hasMedia(n)) break;
+      if (n.nodeType === 1 && n.tagName === 'BR') { if (clean(t)) break; n = n.previousSibling; continue; }
+      t = textOf(n) + ' ' + t;
+      n = n.previousSibling;
+    }
+    return clean(t);
+  }
+  function nextInline(el){
+    var t = '', n = el.nextSibling;
+    while (n) {
+      if (hasMedia(n)) break;
+      if (n.nodeType === 1 && n.tagName === 'BR') { if (clean(t)) break; n = n.nextSibling; continue; }
+      t = t + ' ' + textOf(n);
+      n = n.nextSibling;
+    }
+    return clean(t);
+  }
+  function sibBlock(b, dir){
+    var n = dir < 0 ? b.previousElementSibling : b.nextElementSibling, k = 0;
+    while (n && k < 3) {
+      if (hasMedia(n)) return '';
+      var t = clean(textOf(n));
+      if (t) return t;
+      n = dir < 0 ? n.previousElementSibling : n.nextElementSibling; k++;
+    }
+    return '';
+  }
+  var out = [], seen = {};
+  root.querySelectorAll('img, video').forEach(function(el){
+    var cls = (el.className || '') + '';
+    if (/emoticon|profile|avatar|icon/i.test(cls)) return;
+    var isVideo = el.tagName === 'VIDEO';
+    var src = el.getAttribute('data-src') || el.getAttribute('data-original') || el.currentSrc || el.getAttribute('src') || '';
+    if (isVideo && !src) { var s = el.querySelector('source'); src = s ? s.getAttribute('src') : (el.getAttribute('poster') || ''); }
+    if (!src || src.indexOf('data:') === 0) return;
+    try { src = new URL(src, location.href).href; } catch(e) { return; }
+    if (seen[src]) return; seen[src] = 1;
+    if (!isVideo && el.naturalWidth && el.naturalWidth < 40) return;
+
+    var target = el;
+    while (target.parentElement && target.parentElement !== root &&
+           /^(A|SPAN|PICTURE|STRONG|EM|B|I|U)$/.test(target.parentElement.tagName) &&
+           target.parentElement.querySelectorAll('img,video').length === 1) target = target.parentElement;
+
+    var lab = clean(el.getAttribute('alt') || el.getAttribute('title') || '');
+    if (/\.(png|jpe?g|gif|webp|mp4|webm)$/i.test(lab) || /^(image|img|이미지)$/i.test(lab)) lab = '';
+    if (!lab) lab = prevInline(target);
+    var block = target;
+    while (block.parentElement && block.parentElement !== root) block = block.parentElement;
+    if (!lab && block !== target && block.querySelectorAll('img,video').length === 1) lab = clean(textOf(block));
+    if (!lab) lab = sibBlock(block, -1);
+    if (!lab) lab = nextInline(target);
+    if (!lab) lab = sibBlock(block, 1);
+    out.push({ src: src, label: lab.slice(0, 120), video: isVideo });
+  });
+  return JSON.stringify({ blocked: blocked && out.length === 0, items: out });
+})()
+"""
+    }
+}

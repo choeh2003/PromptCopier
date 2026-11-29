@@ -52,8 +52,8 @@ class MainActivity : Activity() {
         }
 
         note("링크를 복사한 뒤 화면 옆 📋 버튼을 누르면, 그 페이지의 프롬프트를 가져와 클립보드에 넣어줘요.\n" +
-            "· 버튼을 끌어서 위치 이동 · 길게 누르면 이 화면 열기\n" +
-            "· 다른 앱의 '공유' → '프롬프트 복사'로 보내도 돼요")
+            "· 📋을 길게 누르면 그 글의 이미지와 상황 코드를 목록으로 보여줘요\n" +
+            "· 버튼은 끌어서 옮길 수 있어요 · 다른 앱의 '공유' 메뉴로 보내도 돼요")
 
         header("시작하기")
         status = TextView(this).apply { textSize = 14f }
@@ -76,9 +76,18 @@ class MainActivity : Activity() {
             if (u.isNotEmpty()) startActivity(Intent(this, FetchActivity::class.java).putExtra(FetchActivity.EXTRA_URL, u))
         }
 
+        header("이미지 + 상황 코드 목록")
+        button("이미지 목록 열기") {
+            val u = testUrl.text.toString().trim()
+            startActivity(Intent(this, GalleryActivity::class.java).apply { if (u.isNotEmpty()) putExtra("url", u) })
+        }
+
         header("로그인이 필요한 사이트")
         note("여기서 한 번 로그인해 두면, 로그인해야 보이는 페이지도 가져올 수 있어요.")
-        button("앱 안 브라우저로 로그인하기") {
+        button("아카라이브 로그인") {
+            startActivity(Intent(this, LoginActivity::class.java).putExtra("url", "https://arca.live/u/login"))
+        }
+        button("다른 사이트 로그인 (앱 안 브라우저)") {
             startActivity(Intent(this, LoginActivity::class.java))
         }
 
