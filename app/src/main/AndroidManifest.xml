@@ -16,12 +16,8 @@
 
         <activity
             android:name=".MainActivity"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
+            android:exported="true"
+            android:label="설정" />
 
         <activity
             android:name=".FetchActivity"
@@ -41,7 +37,12 @@
         <activity
             android:name=".GalleryActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:label="이미지 목록">
+            <intent-filter android:label="프롬프트 복사기">
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />

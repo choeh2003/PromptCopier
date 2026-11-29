@@ -64,4 +64,21 @@ object Store {
     fun setBubbleY(c: Context, v: Int) = prefs(c).edit().putInt("bubble_y", v).apply()
     fun bubbleLeft(c: Context): Boolean = prefs(c).getBoolean("bubble_left", false)
     fun setBubbleLeft(c: Context, v: Boolean) = prefs(c).edit().putBoolean("bubble_left", v).apply()
+
+    /** Puts text on the clipboard and remembers it, so our own copy is never mistaken for a new link. */
+    fun copyOwn(c: Context, text: String) {
+        val cm = c.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("prompt", text))
+        prefs(c).edit().putInt("own_copy", text.trim().hashCode()).apply()
+    }
+
+    fun isOwnCopy(c: Context, text: String?): Boolean =
+        text != null && prefs(c).contains("own_copy") && prefs(c).getInt("own_copy", 0) == text.trim().hashCode()
+
+    fun trimOn(c: Context): Boolean = prefs(c).getBoolean("trim_on", true)
+    fun setTrimOn(c: Context, v: Boolean) = prefs(c).edit().putBoolean("trim_on", v).apply()
+    fun startMark(c: Context): String = prefs(c).getString("start_mark", "") ?: ""
+    fun endMark(c: Context): String = prefs(c).getString("end_mark", "") ?: ""
+    fun setMarks(c: Context, start: String, end: String) =
+        prefs(c).edit().putString("start_mark", start.trim()).putString("end_mark", end.trim()).apply()
 }

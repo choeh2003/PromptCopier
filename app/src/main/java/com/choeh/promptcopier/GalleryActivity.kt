@@ -49,6 +49,9 @@ class GalleryActivity : Activity() {
     private lateinit var info: TextView
     private lateinit var grid: LinearLayout
     private lateinit var loginBtn: Button
+    private lateinit var promptStatus: TextView
+    private lateinit var promptText: TextView
+    private var prompt = ""
     private lateinit var web: WebView
     private var items: List<Item> = emptyList()
     private var pageUrl = ""
@@ -60,7 +63,7 @@ class GalleryActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        title = "이미지 목록"
+        title = "프롬프트 복사기"
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
@@ -73,7 +76,35 @@ class GalleryActivity : Activity() {
         }
         bar.addView(urlBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bar.addView(Button(this).apply { text = "불러오기"; setOnClickListener { loadFromBox() } })
+        bar.addView(Button(this).apply {
+            text = "설정"
+            setOnClickListener { startActivity(Intent(this@GalleryActivity, MainActivity::class.java)) }
+        })
         root.addView(bar)
+
+        val promptPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setBackgroundColor(0x0F000000)
+        }
+        val promptRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        promptStatus = TextView(this).apply { text = "프롬프트: -"; textSize = 14f; setTypeface(typeface, Typeface.BOLD) }
+        promptRow.addView(promptStatus, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        promptRow.addView(Button(this).apply {
+            text = "다시 복사"; textSize = 12f
+            setOnClickListener { if (prompt.isNotBlank()) { Store.copyOwn(this@GalleryActivity, prompt); toast("프롬프트 복사했어요") } }
+        })
+        promptRow.addView(Button(this).apply {
+            text = "펼치기"; textSize = 12f
+            setOnClickListener {
+                val open = promptText.maxLines != Int.MAX_VALUE
+                promptText.maxLines = if (open) Int.MAX_VALUE else 4
+                text = if (open) "접기" else "펼치기"
+            }
+        })
+        promptPanel.addView(promptRow)
+        promptText = TextView(this).apply { textSize = 13f; maxLines = 4; setTextIsSelectable(true) }
+        promptPanel.addView(promptText)
 
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), 0, dp(8), 0) }
         fun action(t: String, f: () -> Unit) = Button(this).apply { text = t; textSize = 13f; setOnClickListener { f() } }
@@ -95,7 +126,10 @@ class GalleryActivity : Activity() {
         root.addView(loginBtn)
 
         grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(6), 0, dp(6), dp(24)) }
-        root.addView(ScrollView(this).apply { addView(grid) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        val scrollContent = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scrollContent.addView(promptPanel)
+        scrollContent.addView(grid)
+        root.addView(ScrollView(this).apply { addView(scrollContent) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         web = WebView(this)
         Web.setup(web, this)
@@ -113,23 +147,34 @@ class GalleryActivity : Activity() {
 
         val shared = if (intent?.action == Intent.ACTION_SEND) intent.getStringExtra(Intent.EXTRA_TEXT) else intent?.getStringExtra("url")
         Extractor.findUrl(shared)?.let { triedClipboard = true; urlBox.setText(it); load(it) }
-        if (pageUrl.isEmpty()) info.text = "링크를 복사해 두고 이 화면을 열면 자동으로 불러와요."
+        if (pageUrl.isEmpty()) info.text = "링크를 복사해 두고 앱을 열면 프롬프트 복사 + 이미지 목록을 한 번에 보여줘요.\n처음이면 [설정]에서 권한부터 켜 주세요."
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus || triedClipboard) return
+        if (!hasFocus) return
+        if (triedClipboard && pageUrl.isNotEmpty() && items.isEmpty() && prompt.isEmpty()) return
         triedClipboard = true
         val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
         val clip = cm.primaryClip
         val text = if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(this)?.toString() else null
-        Extractor.findUrl(text)?.let { urlBox.setText(it); load(it) }
+        if (Store.isOwnCopy(this, text)) return
+        val url = Extractor.findUrl(text) ?: return
+        if (url == pageUrl) return
+        urlBox.setText(url)
+        load(url)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        val shared = if (intent?.action == Intent.ACTION_SEND) intent.getStringExtra(Intent.EXTRA_TEXT) else intent?.getStringExtra("url")
+        Extractor.findUrl(shared)?.let { if (it != pageUrl) { urlBox.setText(it); load(it) } }
     }
 
     override fun onRestart() {
         super.onRestart()
         // Coming back from the login screen: try again.
-        if (pageUrl.isNotEmpty() && items.isEmpty()) load(pageUrl)
+        if (pageUrl.isNotEmpty() && items.isEmpty() && prompt.isEmpty()) load(pageUrl)
     }
 
     private fun loadFromBox() {
@@ -144,6 +189,9 @@ class GalleryActivity : Activity() {
         token++
         scheduled = false
         items = emptyList()
+        prompt = ""
+        promptStatus.text = "프롬프트: 가져오는 중…"
+        promptText.text = ""
         grid.removeAllViews()
         loginBtn.visibility = View.GONE
         info.text = "불러오는 중…"
@@ -176,13 +224,31 @@ class GalleryActivity : Activity() {
                 o.optBoolean("blocked") && tries < 5 -> main.postDelayed({ extract(t, tries + 1) }, 2500)
                 o.optBoolean("blocked") -> {
                     info.text = "사이트가 막았어요. 로그인이 필요할 수 있어요. 로그인 후 돌아오면 다시 불러와요."
+                    promptStatus.text = "프롬프트: 사이트가 막음"
                     loginBtn.visibility = View.VISIBLE
                 }
                 found.isEmpty() && tries < 3 -> main.postDelayed({ extract(t, tries + 1) }, 2500)
-                found.isEmpty() -> { info.text = "이미지를 찾지 못했어요" }
-                else -> show(found)
+                found.isEmpty() -> { info.text = "이미지를 찾지 못했어요"; grabPrompt(t) }
+                else -> { show(found); grabPrompt(t) }
             }
             Unit
+        }
+    }
+
+    private fun grabPrompt(t: Int) {
+        web.evaluateJavascript(Extractor.renderScript(Store.selectorFor(this, pageUrl))) { raw ->
+            if (t != token) return@evaluateJavascript
+            val r = try { Extractor.fromRendered(JSONTokener(raw).nextValue() as String) } catch (e: Exception) { null }
+            if (r == null || r.text.isBlank()) {
+                promptStatus.text = "프롬프트: 찾지 못했어요"
+                return@evaluateJavascript
+            }
+            val text = PromptTrim.apply(this, r.text)
+            prompt = text
+            Store.copyOwn(this, text)
+            Store.addHistory(this, pageUrl, text)
+            promptStatus.text = "프롬프트 ${text.length}자 복사됨 ✅"
+            promptText.text = text
         }
     }
 
@@ -281,8 +347,7 @@ class GalleryActivity : Activity() {
 
     private fun copy(text: String, what: String) {
         if (text.isBlank()) { toast("복사할 $what 가 없어요"); return }
-        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText(what, text))
+        Store.copyOwn(this, text)
         toast("$what 복사했어요")
     }
 

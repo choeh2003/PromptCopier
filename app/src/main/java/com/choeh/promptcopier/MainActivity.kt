@@ -51,8 +51,9 @@ class MainActivity : Activity() {
             return b
         }
 
-        note("링크를 복사한 뒤 화면 옆 📋 버튼을 누르면, 그 페이지의 프롬프트를 가져와 클립보드에 넣어줘요.\n" +
-            "· 📋을 길게 누르면 그 글의 이미지와 상황 코드를 목록으로 보여줘요\n" +
+        note("· 📋 탭: 복사한 링크에서 프롬프트만 클립보드로\n" +
+            "· 앱 열기: 프롬프트 복사 + 이미지 목록 한 번에\n" +
+            "· 📋 길게: 앱 열기와 같아요\n" +
             "· 버튼은 끌어서 옮길 수 있어요 · 다른 앱의 '공유' 메뉴로 보내도 돼요")
 
         header("시작하기")
@@ -89,6 +90,24 @@ class MainActivity : Activity() {
         }
         button("다른 사이트 로그인 (앱 안 브라우저)") {
             startActivity(Intent(this, LoginActivity::class.java))
+        }
+
+        header("프롬프트만 잘라내기")
+        note("글 전체 대신 '캐릭터 이름' 줄부터 '출력 양식' 코드(링크)까지만 복사해요.\n" +
+            "잘못 잘리면 시작/끝 단어를 직접 적어 주세요. 비워 두면 자동이에요.")
+        val trimBox = android.widget.CheckBox(this).apply {
+            text = "프롬프트만 복사 (켜짐 권장)"
+            isChecked = Store.trimOn(this@MainActivity)
+            setOnCheckedChangeListener { _, on -> Store.setTrimOn(this@MainActivity, on) }
+        }
+        col.addView(trimBox)
+        val startBox = EditText(this).apply { hint = "시작 단어 (예: 이름:)"; setSingleLine(); setText(Store.startMark(this@MainActivity)) }
+        val endBox = EditText(this).apply { hint = "끝 단어 (예: 출력 양식)"; setSingleLine(); setText(Store.endMark(this@MainActivity)) }
+        col.addView(startBox)
+        col.addView(endBox)
+        button("시작/끝 단어 저장") {
+            Store.setMarks(this, startBox.text.toString(), endBox.text.toString())
+            Toast.makeText(this, "저장했어요", Toast.LENGTH_SHORT).show()
         }
 
         header("사이트별 규칙 (선택)")

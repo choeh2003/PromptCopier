@@ -51,6 +51,10 @@ class FetchActivity : Activity() {
         val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
         val clip = cm.primaryClip
         val text = if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(this)?.toString() else null
+        if (Store.isOwnCopy(this, text)) {
+            fail("지금 클립보드엔 가져온 프롬프트가 들어 있어요. 새 링크를 복사해 주세요")
+            return
+        }
         val url = Extractor.findUrl(text)
         if (url == null) fail("복사된 링크가 없어요. 링크를 먼저 복사해 주세요") else start(url)
     }
@@ -82,24 +86,7 @@ class FetchActivity : Activity() {
         root.addView(wv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         Web.setup(wv, this)
 
-        val selJs = if (selector.isNullOrBlank()) "null" else JSONObject.quote(selector)
-        val knownJs = org.json.JSONArray(Extractor.CONTENT_SELECTORS).toString()
-        val script = """
-            (function(){
-              var sel = $selJs, t = '';
-              if (sel) { try { t = Array.prototype.map.call(document.querySelectorAll(sel), function(e){ return e.innerText; }).join('\n\n'); } catch(e) {} }
-              var known = $knownJs, m = '';
-              for (var i = 0; i < known.length && !m; i++) {
-                try {
-                  var best = '';
-                  document.querySelectorAll(known[i]).forEach(function(e){ var x = e.innerText || ''; if (x.trim().length >= 30 && x.length > best.length) best = x; });
-                  m = best;
-                } catch(e) {}
-              }
-              var n = document.getElementById('__NEXT_DATA__');
-              return JSON.stringify({ sel: t, main: m, next: n ? n.textContent : '', body: document.body ? document.body.innerText : '' });
-            })()
-        """.trimIndent()
+        val script = Extractor.renderScript(selector)
 
         var tries = 0
         var scheduled = false
@@ -153,10 +140,10 @@ class FetchActivity : Activity() {
 
     private fun done(url: String, r: Extracted) {
         if (finished) return
-        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("prompt", r.text))
-        Store.addHistory(this, url, r.text)
-        toast("복사 완료 · ${r.text.length}자 (${r.method})")
+        val text = PromptTrim.apply(this, r.text)
+        Store.copyOwn(this, text)
+        Store.addHistory(this, url, text)
+        toast("복사 완료 · ${text.length}자" + if (text.length < r.text.length) " (프롬프트만)" else "")
         close()
     }
 
