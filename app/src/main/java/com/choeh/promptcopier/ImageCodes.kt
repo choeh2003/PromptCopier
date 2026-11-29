@@ -43,9 +43,57 @@ object ImageCodes {
     private val PAIR_KEY = Regex("""(?:^|(?<=[\s,|·]))([A-Za-z0-9_]{1,8}|[가-힣]{1,6})\s*(?:=|:|：|-(?=\S)|\.(?=\S)|\))\s*""")
     private val BULLET = Regex("""^\s*([-*•·▶▷○●]|\d+[.)])\s*""")
 
+    /** Consecutive lines of "code + meaning" pairs with plain ASCII codes, e.g. "01 기본 / 02 미소 …" or "레제:REZE". */
+    private data class Block(val start: Int, val codes: List<Code>)
+
+    private fun findBlocks(lines: List<String>): List<Block> {
+        val out = ArrayList<Block>()
+        var cur = ArrayList<Code>()
+        var start = -1
+        fun flush() {
+            if (cur.isNotEmpty() && cur.all { ASCII_CODE.matches(it.code) }) out.add(Block(start, cur.distinctBy { it.code }))
+            cur = ArrayList(); start = -1
+        }
+        for ((i, l) in lines.withIndex()) {
+            if (l.contains("http")) { flush(); continue }
+            val p = parsePairs(l.replace(BULLET, ""))
+            if (p == null || p.isEmpty() || !p.all { ASCII_CODE.matches(it.code) }) { flush(); continue }
+            if (start < 0) start = i
+            cur.addAll(p)
+        }
+        flush()
+        return out
+    }
+
+    private val SMALL_SLOT = Regex("""(캐릭|char|인물|이름|name|who)""", RegexOption.IGNORE_CASE)
+    private val BIG_SLOT = Regex("""(상황|표정|감정|emotion|emote|face|situation|이미지|image|pose|포즈)""", RegexOption.IGNORE_CASE)
+
+    /** For link slots with no list named after them, pick lists from the post (usually right below the link). */
+    private fun assignBlocks(tpl: Template, lineIdx: Int, known: List<List<Code>?>, blocks: List<Block>, used: MutableSet<Int>): List<List<Code>> {
+        val result = known.toMutableList()
+        val missing = result.indices.filter { result[it].isNullOrEmpty() }
+        for (slot in missing) {
+            val free = blocks.indices.filter { it !in used }
+            if (free.isEmpty()) break
+            val after = free.filter { blocks[it].start > lineIdx }.ifEmpty { free }
+            val name = tpl.names[slot]
+            val pick = when {
+                SMALL_SLOT.containsMatchIn(name) -> after.minByOrNull { blocks[it].codes.size }
+                BIG_SLOT.containsMatchIn(name) -> after.maxByOrNull { blocks[it].codes.size }
+                else -> after.minByOrNull { blocks[it].start }
+            } ?: continue
+            used.add(pick)
+            result[slot] = blocks[pick].codes
+        }
+        return result.map { it ?: emptyList() }
+    }
+
     fun parse(text: String): Result {
         val lines = text.lines()
         val lists = findNamedLists(lines)
+        val namedCodeSets = lists.values.map { l -> l.map { it.code }.toSet() }
+        val blocks = findBlocks(lines).filter { b -> b.codes.map { it.code }.toSet() !in namedCodeSets }
+        val usedBlocks = HashSet<Int>()
         val items = LinkedHashMap<String, GalleryActivity.Item>()
         val missing = ArrayList<Template>()
         val formatLinks = LinkedHashSet<String>()
@@ -55,7 +103,8 @@ object ImageCodes {
                 val url = cleanUrl(m.value)
                 val tpl = templateOf(url, lists)
                 if (tpl != null) {
-                    val codeLists = tpl.names.map { lists[it] ?: enumeratedCodes(it) }
+                    val known = tpl.names.map { n -> lists[n] ?: enumeratedCodes(n).ifEmpty { null } }
+                    val codeLists = if (known.any { it == null }) assignBlocks(tpl, idx, known, blocks, usedBlocks) else known.map { it!! }
                     if (codeLists.any { it.isEmpty() }) missing.add(tpl)
                     else expand(tpl, codeLists).forEach { if (items.size < MAX_ITEMS) items.putIfAbsent(it.src, it) }
                     continue
@@ -161,17 +210,33 @@ object ImageCodes {
     }
 
     /** One line of a code list → its codes. */
-    private fun parseCodeLine(raw: String): List<Code> {
+    private fun parseCodeLine(raw: String): List<Code> = parsePairs(raw) ?: parseLoose(raw)
+
+    // "01 기본", "A1 웃음" — a short code, a space, then what it means.
+    private val SPACE_PAIR = Regex("""^([0-9]{1,3}|[A-Za-z][A-Za-z0-9_]{0,7})\s+(\S.{0,30})$""")
+    private val ASCII_CODE = Regex("""^[A-Za-z0-9_\-]{1,30}$""")
+
+    /** Lines that are clearly "code + meaning" pairs. Returns null when the line isn't one. */
+    private fun parsePairs(raw: String): List<Code>? {
         val line = raw.trim()
-        if (line.isEmpty()) return emptyList()
+        if (line.isEmpty()) return null
         val keys = PAIR_KEY.findAll(line).toList()
         if (keys.size >= 2 || (keys.size == 1 && keys[0].range.first == 0 && line.length <= 60)) {
             return keys.mapIndexed { k, m ->
                 val end = if (k + 1 < keys.size) keys[k + 1].range.first else line.length
-                val desc = line.substring(m.range.last + 1, end).trim().trim(',', '|', '·', ' ')
-                Code(m.groupValues[1], desc)
+                val desc = line.substring(m.range.last + 1, end).trim().trim(',', '|', '·', ' ', '"')
+                val key = m.groupValues[1]
+                // "레제:REZE" — the name comes first and the code after it.
+                if (!ASCII_CODE.matches(key) && ASCII_CODE.matches(desc)) Code(desc, key) else Code(key, desc)
             }
         }
+        SPACE_PAIR.find(line)?.let { return listOf(Code(it.groupValues[1], it.groupValues[2].trim())) }
+        return null
+    }
+
+    private fun parseLoose(raw: String): List<Code> {
+        val line = raw.trim()
+        if (line.isEmpty()) return emptyList()
         if (line.length > 60 && !line.contains(',')) return emptyList()  // a sentence, not a list
         var parts = line.split(Regex("""[,/|、，;]"""))
         if (parts.size == 1) {
