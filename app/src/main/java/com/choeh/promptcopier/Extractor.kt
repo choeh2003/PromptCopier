@@ -17,6 +17,13 @@ object Extractor {
     /** Text shorter than this from a plain download triggers the WebView (JavaScript) fallback. */
     const val MIN_GOOD = 150
 
+    /** Post-body containers of common boards/blogs (Arca Live first). Comments and post lists live outside these. */
+    val CONTENT_SELECTORS = listOf(
+        ".article-body .article-content", ".article-content", ".fr-view",
+        ".se-main-container", "#postViewArea", ".post-content", ".entry-content", ".post-body",
+        ".article_view", ".write_div", ".xe_content", ".view_content", "#article_content", ".tt_article_useless_p_margin"
+    )
+
     private val URL_RE = Regex("""https?://[^\s<>"'`]+""")
 
     // Keys that usually hold a character's prompt, in priority order.
@@ -84,6 +91,13 @@ object Extractor {
             }
         }
 
+        for (sel in CONTENT_SELECTORS) {
+            val el = try { doc.select(sel) } catch (e: Exception) { null }
+                ?.filter { it.text().length >= 30 }?.maxByOrNull { it.text().length } ?: continue
+            val t = clean(htmlToText(el))
+            if (t.isNotBlank()) return Extracted(t, "본문")
+        }
+
         var bestJson: String? = null
         for (s in doc.select("script#__NEXT_DATA__, script[type=application/json], script[type=application/ld+json]")) {
             val found = fromJson(s.data()) ?: continue
@@ -111,6 +125,8 @@ object Extractor {
         val o = JSONObject(raw)
         val sel = clean(o.optString("sel"))
         if (sel.isNotBlank()) return Extracted(sel, "사이트 규칙")
+        val main = clean(o.optString("main"))
+        if (main.length >= 30) return Extracted(main, "본문")
         val next = o.optString("next")
         if (next.isNotBlank()) {
             fromJson(next)?.let { if (it.length >= 80) return Extracted(it, "페이지 데이터") }

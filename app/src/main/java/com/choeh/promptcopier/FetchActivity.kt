@@ -83,12 +83,21 @@ class FetchActivity : Activity() {
         Web.setup(wv, this)
 
         val selJs = if (selector.isNullOrBlank()) "null" else JSONObject.quote(selector)
+        val knownJs = org.json.JSONArray(Extractor.CONTENT_SELECTORS).toString()
         val script = """
             (function(){
               var sel = $selJs, t = '';
               if (sel) { try { t = Array.prototype.map.call(document.querySelectorAll(sel), function(e){ return e.innerText; }).join('\n\n'); } catch(e) {} }
+              var known = $knownJs, m = '';
+              for (var i = 0; i < known.length && !m; i++) {
+                try {
+                  var best = '';
+                  document.querySelectorAll(known[i]).forEach(function(e){ var x = e.innerText || ''; if (x.trim().length >= 30 && x.length > best.length) best = x; });
+                  m = best;
+                } catch(e) {}
+              }
               var n = document.getElementById('__NEXT_DATA__');
-              return JSON.stringify({ sel: t, next: n ? n.textContent : '', body: document.body ? document.body.innerText : '' });
+              return JSON.stringify({ sel: t, main: m, next: n ? n.textContent : '', body: document.body ? document.body.innerText : '' });
             })()
         """.trimIndent()
 
