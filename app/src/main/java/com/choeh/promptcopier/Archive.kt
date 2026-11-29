@@ -5,6 +5,9 @@ import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The 보관함: each saved post is a folder inside the app's private storage with
@@ -96,15 +99,15 @@ object Archive {
         var ok = 0
         var absent = 0
         var failed = 0
+        val results = downloadAll(dir, items.indices.toList(), items, fetch, progress)
         items.forEachIndexed { i, item ->
             val x = JSONObject().put("label", item.label).put("orig", item.orig).put("video", item.video)
-            when (val r = download(dir, i, item, fetch)) {
+            when (val r = results[i]) {
                 null -> { failed++; x.put("file", "").put("status", "fail") }
                 "" -> { absent++; x.put("file", "").put("status", "none") }
                 else -> { ok++; x.put("file", r).put("status", "ok") }
             }
             arr.put(x)
-            progress(i + 1, items.size)
         }
         val meta = JSONObject()
             .put("url", url).put("title", title).put("category", category).put("prompt", prompt)
@@ -133,18 +136,44 @@ object Archive {
         var ok = 0
         var absent = 0
         var failed = 0
-        todo.forEachIndexed { n, k ->
+        val all = (0 until arr.length()).map {
+            val x = arr.getJSONObject(it)
+            GalleryActivity.Item(x.optString("orig"), x.optString("label"), x.optBoolean("video"), x.optString("orig"))
+        }
+        val results = downloadAll(dir, todo, all, fetch, progress)
+        for (k in todo) {
             val x = arr.getJSONObject(k)
-            val item = GalleryActivity.Item(x.optString("orig"), x.optString("label"), x.optBoolean("video"), x.optString("orig"))
-            when (val r = download(dir, k, item, fetch)) {
+            when (val r = results[k]) {
                 null -> failed++
                 "" -> { absent++; x.put("status", "none") }
                 else -> { ok++; x.put("file", r).put("status", "ok") }
             }
-            progress(n + 1, todo.size)
         }
         writeMeta(dir, o)
         return SaveResult(ok, absent, failed)
+    }
+
+    /** Downloads several images at once. Result per index: file name, "" (not in the original) or null (failed). */
+    private fun downloadAll(
+        dir: File,
+        indices: List<Int>,
+        items: List<GalleryActivity.Item>,
+        fetch: (String) -> Pair<ByteArray, String?>,
+        progress: (Int, Int) -> Unit
+    ): Array<String?> {
+        val out = arrayOfNulls<String>(items.size)
+        if (indices.isEmpty()) return out
+        val pool = Executors.newFixedThreadPool(6)
+        val done = AtomicInteger()
+        for (i in indices) {
+            pool.execute {
+                out[i] = download(dir, i, items[i], fetch)
+                progress(done.incrementAndGet(), indices.size)
+            }
+        }
+        pool.shutdown()
+        pool.awaitTermination(6, TimeUnit.HOURS)
+        return out
     }
 
     /** Returns the file name, "" if the original does not have this image, or null on failure. */

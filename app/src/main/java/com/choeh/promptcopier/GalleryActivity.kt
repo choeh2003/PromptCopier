@@ -41,8 +41,7 @@ class GalleryActivity : Activity() {
     data class Item(val src: String, val label: String, val video: Boolean, val orig: String = src)
 
     private val main = Handler(Looper.getMainLooper())
-    private val pool = Executors.newFixedThreadPool(3)
-    private val saver = Executors.newSingleThreadExecutor()
+    private val pool = Executors.newFixedThreadPool(4)
     private var absentCount = 0
     private val cache = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.byteCount
@@ -66,7 +65,8 @@ class GalleryActivity : Activity() {
     private var formatUrl = ""
     private var pendingItems: List<Item> = emptyList()
     private var pageTitle = ""
-    private var savedMode = false     // showing an entry from the 보관함 (no network needed)
+    private var savedMode = false
+    private var currentSavedId: String? = null     // showing an entry from the 보관함 (no network needed)
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -166,6 +166,7 @@ class GalleryActivity : Activity() {
         }
         root.addView(web, LinearLayout.LayoutParams(dp(2), dp(2)))
         setContentView(root)
+        Thread { Web.trimCache(applicationContext) }.start()
 
         val shared = if (intent?.action == Intent.ACTION_SEND) intent.getStringExtra(Intent.EXTRA_TEXT) else intent?.getStringExtra("url")
         val savedId = intent?.getStringExtra("saved")
@@ -212,6 +213,7 @@ class GalleryActivity : Activity() {
     private fun load(url: String) {
         pageUrl = url
         savedMode = false
+        currentSavedId = null
         pageTitle = ""
         retryBtn.visibility = View.GONE
         phase = 0
@@ -448,53 +450,7 @@ class GalleryActivity : Activity() {
         }
     }
 
-    private fun fetchBytes(src: String): Pair<ByteArray, String?> {
-        if (src.startsWith("file:")) {
-            val f = java.io.File(Uri.parse(src).path ?: throw Exception("bad path"))
-            val ext = f.extension.lowercase()
-            val type = when (ext) { "jpg", "jpeg" -> "image/jpeg"; "mp4" -> "video/mp4"; "img" -> null; else -> "image/$ext" }
-            return f.readBytes() to type
-        }
-        // Image servers (r2.dev etc.) refuse bursts of requests: wait and retry instead of giving up.
-        var wait = 1500L
-        var last: Exception = Exception("failed")
-        repeat(6) {
-            try {
-                val conn = URL(src).openConnection() as HttpURLConnection
-                conn.connectTimeout = 15000
-                conn.readTimeout = 30000
-                conn.setRequestProperty("User-Agent", Web.userAgent(this))
-                conn.setRequestProperty("Referer", pageUrl)
-                Web.cookiesFor(src)?.let { if (it.isNotBlank()) conn.setRequestProperty("Cookie", it) }
-                val code = conn.responseCode
-                when {
-                    code == 404 || code == 410 -> { conn.disconnect(); throw Web.NotFound(code) }
-                    code == 429 || code >= 500 || code == 403 -> {
-                        val ra = conn.getHeaderField("Retry-After")?.toLongOrNull()
-                        conn.disconnect()
-                        last = Exception("HTTP $code")
-                        Thread.sleep(if (ra != null) (ra * 1000).coerceAtMost(30000) else wait)
-                        wait = (wait * 2).coerceAtMost(20000)
-                        return@repeat
-                    }
-                    code >= 400 -> { conn.disconnect(); throw Exception("HTTP $code") }
-                }
-                val type = conn.contentType
-                val bytes = conn.inputStream.use { it.readBytes() }
-                conn.disconnect()
-                return bytes to type
-            } catch (e: Web.NotFound) {
-                throw e
-            } catch (e: InterruptedException) {
-                throw e
-            } catch (e: java.io.IOException) {
-                last = e
-                Thread.sleep(wait)
-                wait = (wait * 2).coerceAtMost(20000)
-            }
-        }
-        throw last
-    }
+    private fun fetchBytes(src: String): Pair<ByteArray, String?> = Web.fetchBytes(this, src, pageUrl)
 
     private fun options(i: Int, item: Item) {
         val choices = arrayOf("코드 복사", "이미지 주소 복사", "코드+주소 복사", "갤러리에 저장")
@@ -570,6 +526,7 @@ class GalleryActivity : Activity() {
         main.removeCallbacksAndMessages(null)
         web.stopLoading()
         savedMode = true
+        currentSavedId = e.id
         pageUrl = e.url
         pageTitle = e.title
         urlBox.setText(e.url)
@@ -618,38 +575,47 @@ class GalleryActivity : Activity() {
     }
 
     private fun doArchive(title: String, category: String) {
-        val list = items
-        val url = pageUrl
-        val text = prompt
-        toast("보관 중… 이미지 ${list.size}개 (화면을 나가도 계속돼요)")
-        saver.execute {
-            val r = Archive.save(this, url, title, category, text, list, { fetchBytes(it) }) { done, n ->
-                if (done % 5 == 0 || done == n) main.post { if (!savedMode && url == pageUrl) info.text = "보관 중… $done/$n" }
-            }
-            main.post {
-                val msg = buildString {
-                    append("📦 보관함에 저장했어요 · 이미지 ${r.ok}개")
-                    if (r.absent > 0) append(" · 원본에 없는 조합 ${r.absent}개 제외")
-                    if (r.failed > 0) append(" · ⚠ 못 받음 ${r.failed}개 (보관함에서 다시 받기)")
-                }
-                if (url == pageUrl) info.text = msg
-                toast(msg)
-            }
-        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7)
+        ArchiveService.enqueue(this, ArchiveService.Job.Save(pageUrl, title, category, prompt, items))
+        info.text = "📦 보관 중… 진행 상황은 알림창에 나와요 (앱을 나가도 계속돼요)"
+        toast("보관을 시작했어요. 앱을 나가도 계속 저장돼요")
     }
 
     private fun retryArchive(id: String) {
         retryBtn.visibility = View.GONE
-        toast("못 받은 이미지 다시 받는 중…")
-        saver.execute {
-            val r = Archive.retryFailed(this, id, { fetchBytes(it) }) { done, n ->
-                if (done % 5 == 0 || done == n) main.post { info.text = "다시 받는 중… $done/$n" }
-            }
+        ArchiveService.enqueue(this, ArchiveService.Job.Retry(id, pageTitle.ifBlank { "글" }, pageUrl))
+        info.text = "못 받은 이미지 다시 받는 중… (알림창에서 진행 상황 확인)"
+    }
+
+    private val archiveListener = object : ArchiveService.Listener {
+        override fun progress(key: String, done: Int, total: Int) {
+            if (done % 5 != 0 && done != total) return
+            main.post { if (key == pageUrl || key == currentSavedId) info.text = "📦 보관 중… $done/$total (앱을 나가도 계속돼요)" }
+        }
+
+        override fun finished(key: String, result: Archive.SaveResult) {
             main.post {
-                toast("새로 받음 ${r.ok}개" + (if (r.failed > 0) " · 아직 못 받음 ${r.failed}개" else ""))
-                openSaved(id)
+                if (key == currentSavedId) { openSaved(key); return@post }
+                if (key != pageUrl) return@post
+                info.text = buildString {
+                    append("📦 보관함에 저장했어요 · 이미지 ${result.ok}개")
+                    if (result.absent > 0) append(" · 원본에 없는 조합 ${result.absent}개 제외")
+                    if (result.failed > 0) append(" · ⚠ 못 받음 ${result.failed}개")
+                }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ArchiveService.listener = archiveListener
+    }
+
+    override fun onPause() {
+        if (ArchiveService.listener === archiveListener) ArchiveService.listener = null
+        super.onPause()
     }
 
     private fun toast(m: String) = Toast.makeText(applicationContext, m, Toast.LENGTH_SHORT).show()
@@ -658,7 +624,6 @@ class GalleryActivity : Activity() {
         token++
         main.removeCallbacksAndMessages(null)
         pool.shutdownNow()
-        saver.shutdown()   // let a running 보관 finish
         web.destroy()
         super.onDestroy()
     }
