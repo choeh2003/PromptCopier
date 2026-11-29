@@ -58,6 +58,9 @@ class GalleryActivity : Activity() {
     private var token = 0
     private var scheduled = false
     private var triedClipboard = false
+    private var phase = 0            // 0 = the post, 1 = the output-format link found in it
+    private var formatUrl = ""
+    private var pendingItems: List<Item> = emptyList()
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -139,7 +142,7 @@ class GalleryActivity : Activity() {
                 if (url == null || url == "about:blank" || scheduled) return
                 scheduled = true
                 val t = token
-                main.postDelayed({ extract(t, 1) }, 2500)
+                main.postDelayed({ if (phase == 0) extract(t, 1) else extractFormat(t, 1) }, 2500)
             }
         }
         root.addView(web, LinearLayout.LayoutParams(dp(2), dp(2)))
@@ -186,6 +189,8 @@ class GalleryActivity : Activity() {
 
     private fun load(url: String) {
         pageUrl = url
+        phase = 0
+        pendingItems = emptyList()
         token++
         scheduled = false
         items = emptyList()
@@ -198,7 +203,7 @@ class GalleryActivity : Activity() {
         web.stopLoading()
         web.loadUrl(url)
         val t = token
-        main.postDelayed({ if (t == token && !scheduled) { scheduled = true; extract(t, 1) } }, 20000)
+        main.postDelayed({ if (t == token && phase == 0 && !scheduled) { scheduled = true; extract(t, 1) } }, 20000)
     }
 
     private fun loginUrlFor(url: String): String {
@@ -230,11 +235,62 @@ class GalleryActivity : Activity() {
                 else -> {
                     usePrompt(r!!.text)
                     val found = ImageCodes.parse(r!!.text)
-                    if (found.items.isNotEmpty()) show(found.items, "출력 형식")
-                    else pageImages(t, found.templates.firstOrNull())
+                    when {
+                        found.formatLinks.isNotEmpty() -> {
+                            pendingItems = found.items
+                            followFormat(t, found.formatLinks.first())
+                        }
+                        found.items.isNotEmpty() -> show(found.items, "출력 형식")
+                        else -> pageImages(t, found.templates.firstOrNull())
+                    }
                 }
             }
             Unit
+        }
+    }
+
+    /** The output format is kept behind a link: open it and collect the images and codes there. */
+    private fun followFormat(t: Int, link: String) {
+        if (t != token) return
+        phase = 1
+        formatUrl = link
+        scheduled = false
+        info.text = "출력 양식 링크 여는 중…\n$link"
+        web.loadUrl(link)
+        main.postDelayed({ if (t == token && phase == 1 && !scheduled) { scheduled = true; extractFormat(t, 1) } }, 20000)
+    }
+
+    private fun extractFormat(t: Int, tries: Int) {
+        if (t != token || isFinishing) return
+        web.evaluateJavascript(Extractor.renderScript(null)) { raw ->
+            if (t != token) return@evaluateJavascript
+            val o = try { JSONObject(JSONTokener(raw).nextValue() as String) } catch (e: Exception) { null }
+            val text = o?.optString("main").orEmpty().ifBlank { o?.optString("body").orEmpty() }
+            val parsed = ImageCodes.parse(text)
+            when {
+                parsed.items.isNotEmpty() -> show(parsed.items, "출력 양식 링크")
+                tries < 3 -> main.postDelayed({ extractFormat(t, tries + 1) }, 2500)
+                else -> formatPageImages(t, parsed.templates.firstOrNull())
+            }
+            Unit
+        }
+    }
+
+    private fun formatPageImages(t: Int, template: String?) {
+        web.evaluateJavascript(JS) { raw ->
+            if (t != token) return@evaluateJavascript
+            val o = try { JSONObject(JSONTokener(raw).nextValue() as String) } catch (e: Exception) { null }
+            val list = o?.optJSONArray("items")
+            val found = (0 until (list?.length() ?: 0)).map {
+                val x = list!!.getJSONObject(it)
+                Item(x.optString("src"), x.optString("label"), x.optBoolean("video"))
+            }
+            when {
+                found.isNotEmpty() -> show(found, "출력 양식 링크")
+                pendingItems.isNotEmpty() -> show(pendingItems, "출력 형식")
+                else -> { info.text = "출력 양식 링크에서도 이미지를 찾지 못했어요\n$formatUrl" }
+            }
+            if (found.isEmpty() && template != null) askCodes(template)
         }
     }
 
@@ -317,11 +373,11 @@ class GalleryActivity : Activity() {
         }
         box.addView(label)
         box.setOnClickListener { options(i, item) }
-        loadThumb(item, img)
+        loadThumb(item, img, label)
         return box
     }
 
-    private fun loadThumb(item: Item, iv: ImageView) {
+    private fun loadThumb(item: Item, iv: ImageView, label: TextView) {
         cache.get(item.src)?.let { iv.setImageBitmap(it); return }
         if (item.video) return
         val t = token
@@ -337,7 +393,11 @@ class GalleryActivity : Activity() {
                 null
             }
             if (bmp != null) cache.put(item.src, bmp)
-            main.post { if (t == token && bmp != null) iv.setImageBitmap(bmp) }
+            main.post {
+                if (t != token) return@post
+                if (bmp != null) iv.setImageBitmap(bmp)
+                else label.text = label.text.toString() + "\n⚠ 이미지를 못 불러왔어요 (눌러서 주소 복사)"
+            }
         }
     }
 

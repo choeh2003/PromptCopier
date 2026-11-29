@@ -11,15 +11,18 @@ import android.net.Uri
  *     → one image per code.
  */
 object ImageCodes {
-    data class Result(val items: List<GalleryActivity.Item>, val templates: List<String>)
+    data class Result(val items: List<GalleryActivity.Item>, val templates: List<String>, val formatLinks: List<String>)
 
     private val RAW_URL = Regex("""https?://[^\s"'`]+""")
     private val PLACEHOLDER = Regex("""\{\{?[^{}/]{1,40}\}?\}|\[[^\[\]/]{1,40}]|<[^<>/]{1,40}>|%s|\$\{[^}]{1,40}\}|\([^()/]{1,40}\)""")
     private val IMAGE_EXT = Regex("""\.(png|jpe?g|gif|webp|avif|bmp)(\?|#|$)""", RegexOption.IGNORE_CASE)
+    // Hosts that serve the image file itself (not a page around it).
     private val IMAGE_HOST = Regex(
-        """(imgur\.com|namu\.la|postimg|ibb\.co|catbox\.moe|discordapp|googleusercontent|pinimg|gyazo|imgbb|cloudinary|imagekit|i\.redd\.it|pbs\.twimg)""",
+        """://(i\.imgur\.com|[a-z0-9-]*\.?namu\.la|i\.ibb\.co|i\.postimg\.cc|files\.catbox\.moe|cdn\.discordapp\.com|media\.discordapp\.net|lh\d\.googleusercontent\.com|i\.pinimg\.com|i\.redd\.it|pbs\.twimg\.com|res\.cloudinary\.com|ik\.imagekit\.io)/""",
         RegexOption.IGNORE_CASE
     )
+    // Words that mark the output-format part of a prompt.
+    private val FORMAT_HINT = Regex("""(출력|양식|형식|output|format|이미지\s*(코드|링크|목록|모음))""", RegexOption.IGNORE_CASE)
     private val MD_IMG = Regex("""!?\[([^\]]{1,60})]\((https?://[^)\s]+)\)""")
     private val CODE_HEAD = Regex(
         """(상황\s*코드|이미지\s*코드|코드\s*(목록|리스트)|상황\s*(목록|리스트)?|감정\s*(목록|리스트)?|표정\s*(목록|리스트)?|emotions?|codes?|tags?|keywords?)\s*[:：=]""",
@@ -31,6 +34,7 @@ object ImageCodes {
         val lines = text.lines()
         val items = LinkedHashMap<String, GalleryActivity.Item>()
         val templates = LinkedHashSet<String>()
+        val formatLinks = LinkedHashSet<String>()
 
         lines.forEachIndexed { idx, line ->
             for (m in RAW_URL.findAll(line)) {
@@ -39,7 +43,12 @@ object ImageCodes {
                     templates.add(url)
                     continue
                 }
-                if (!looksImage(url) || items.containsKey(url)) continue
+                if (!looksImage(url)) {
+                    val near = line + " " + (if (idx > 0) lines[idx - 1] else "")
+                    if (FORMAT_HINT.containsMatchIn(near)) formatLinks.add(url)
+                    continue
+                }
+                if (items.containsKey(url)) continue
                 items[url] = GalleryActivity.Item(url, labelFor(line, url, lines, idx), false)
             }
         }
@@ -55,7 +64,7 @@ object ImageCodes {
                 }
             }
         }
-        return Result(items.values.toList(), templates.toList())
+        return Result(items.values.toList(), templates.toList(), formatLinks.toList())
     }
 
     /** Builds images for a template with codes the person typed in. */
