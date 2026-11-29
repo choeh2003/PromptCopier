@@ -1,6 +1,5 @@
 package com.choeh.promptcopier
 
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -59,10 +58,11 @@ class FetchActivity : Activity() {
     private fun start(url: String) {
         toast("가져오는 중…")
         val selector = Store.selectorFor(this, url)
+        val ua = Web.userAgent(this)
         Thread {
             val result = try {
-                val html = Extractor.download(url)
-                Extractor.fromHtml(html, url, selector)
+                val html = Extractor.download(url, ua) { Web.cookiesFor(it) }
+                Extractor.fromHtml(html, url, selector).takeUnless { Web.looksBlocked(it.text) }
             } catch (e: Exception) {
                 null
             }
@@ -74,15 +74,13 @@ class FetchActivity : Activity() {
     }
 
     /** Fallback for pages that build their content with JavaScript (or need the login made in LoginActivity). */
-    @SuppressLint("SetJavaScriptEnabled")
     private fun renderWithWebView(url: String, selector: String?, plain: Extracted?) {
         if (finished) return
         val wv = WebView(this)
         webView = wv
         wv.alpha = 0f
         root.addView(wv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        wv.settings.javaScriptEnabled = true
-        wv.settings.domStorageEnabled = true
+        Web.setup(wv, this)
 
         val selJs = if (selector.isNullOrBlank()) "null" else JSONObject.quote(selector)
         val script = """
@@ -94,31 +92,52 @@ class FetchActivity : Activity() {
             })()
         """.trimIndent()
 
+        var tries = 0
         var scheduled = false
-        val grab = Runnable {
+        lateinit var grab: Runnable
+        grab = Runnable {
             if (finished) return@Runnable
+            tries++
             wv.evaluateJavascript(script) { raw ->
                 val r = try {
-                    val s = JSONTokener(raw).nextValue() as String
-                    Extractor.fromRendered(s)
+                    Extractor.fromRendered(JSONTokener(raw).nextValue() as String)
                 } catch (e: Exception) {
                     null
                 }
-                val best = listOfNotNull(r, plain).maxByOrNull { it.text.length }
-                if (best != null && best.text.isNotBlank()) done(url, best)
-                else fail("프롬프트를 찾지 못했어요")
+                val blocked = r == null || Web.looksBlocked(r.text)
+                when {
+                    // Security check pages ("Just a moment…") often clear themselves after a few seconds.
+                    blocked && tries < 6 -> main.postDelayed(grab, 2500)
+                    blocked -> blockedBySite(url, plain)
+                    else -> {
+                        val best = listOfNotNull(r, plain).maxByOrNull { it.text.length }
+                        if (best != null && best.text.isNotBlank()) done(url, best)
+                        else fail("프롬프트를 찾지 못했어요")
+                    }
+                }
             }
         }
         wv.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, u: String?) {
                 if (scheduled) return
                 scheduled = true
-                main.postDelayed(grab, 3500)
+                main.postDelayed(grab, 3000)
             }
         }
         // Safety net if the page never finishes loading.
         main.postDelayed({ if (!scheduled) { scheduled = true; grab.run() } }, 20000)
         wv.loadUrl(url)
+    }
+
+    /** The site showed a block/check page. Open it in the in-app browser so the person can get through once. */
+    private fun blockedBySite(url: String, plain: Extracted?) {
+        if (plain != null && plain.text.length >= 80 && !Web.looksBlocked(plain.text)) {
+            done(url, plain)
+            return
+        }
+        toast("사이트가 앱 접속을 막았어요. 열리는 화면에서 페이지가 보이면 뒤로 가기 후 📋을 다시 눌러주세요")
+        startActivity(Intent(this, LoginActivity::class.java).putExtra("url", url))
+        close()
     }
 
     private fun done(url: String, r: Extracted) {

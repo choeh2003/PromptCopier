@@ -33,14 +33,15 @@ object Extractor {
         return URL_RE.find(text)?.value?.trimEnd('.', ',', ')', ']', '}', '>', '"', '\'')
     }
 
-    fun download(url: String): String {
+    fun download(url: String, ua: String = UA, cookies: ((String) -> String?)? = null): String {
         var current = url
         repeat(5) {
             val conn = URL(current).openConnection() as HttpURLConnection
             conn.instanceFollowRedirects = false
             conn.connectTimeout = 15000
             conn.readTimeout = 20000
-            conn.setRequestProperty("User-Agent", UA)
+            conn.setRequestProperty("User-Agent", ua)
+            cookies?.invoke(current)?.let { if (it.isNotBlank()) conn.setRequestProperty("Cookie", it) }
             conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
             conn.setRequestProperty("Accept-Language", "ko-KR,ko;q=0.9,en;q=0.8")
             val code = conn.responseCode
