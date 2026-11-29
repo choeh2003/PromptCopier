@@ -88,7 +88,7 @@ object ImageCodes {
         }
     }
 
-    private fun templateOf(url: String, lists: Map<String, List<String>>): Template? {
+    private fun templateOf(url: String, lists: Map<String, List<Code>>): Template? {
         val path = url.substringAfter("://").substringAfter('/', "")
         if (path.isEmpty()) return null
         val decodedPath = Uri.decode(path)
