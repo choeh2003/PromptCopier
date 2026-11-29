@@ -92,7 +92,7 @@ object Extractor {
         }
 
         for (sel in CONTENT_SELECTORS) {
-            val el = try { doc.select(sel) } catch (e: Exception) { null }
+            val el = try { doc.select(sel).toList() } catch (e: Exception) { null }
                 ?.filter { it.text().length >= 30 }?.maxByOrNull { it.text().length } ?: continue
             val t = clean(htmlToText(el))
             if (t.isNotBlank()) return Extracted(t, "본문")
