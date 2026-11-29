@@ -44,22 +44,28 @@ object ImageCodes {
     private val BULLET = Regex("""^\s*([-*•·▶▷○●]|\d+[.)])\s*""")
 
     /** Consecutive lines of "code + meaning" pairs with plain ASCII codes, e.g. "01 기본 / 02 미소 …" or "레제:REZE". */
-    private data class Block(val start: Int, val codes: List<Code>)
+    private data class Block(val start: Int, val codes: List<Code>, val heading: String)
 
     private fun findBlocks(lines: List<String>): List<Block> {
         val out = ArrayList<Block>()
         var cur = ArrayList<Code>()
         var start = -1
+        var heading = ""
+        var blockHeading = ""
         fun flush() {
-            if (cur.isNotEmpty() && cur.all { ASCII_CODE.matches(it.code) }) out.add(Block(start, cur.distinctBy { it.code }))
+            if (cur.isNotEmpty() && cur.all { ASCII_CODE.matches(it.code) }) out.add(Block(start, cur.distinctBy { it.code }, blockHeading))
             cur = ArrayList(); start = -1
         }
         for ((i, l) in lines.withIndex()) {
             if (l.isBlank()) continue   // boards put a blank line between every line; it doesn't end the list
             if (l.contains("http")) { flush(); continue }
             val p = parsePairs(l.replace(BULLET, ""))
-            if (p == null || p.isEmpty() || !p.all { ASCII_CODE.matches(it.code) }) { flush(); continue }
-            if (start < 0) start = i
+            if (p == null || p.isEmpty() || !p.all { ASCII_CODE.matches(it.code) }) {
+                flush()
+                if (l.trim().length <= 30) heading = l.trim()   // "##감정", "#체위코드" …
+                continue
+            }
+            if (start < 0) { start = i; blockHeading = heading }
             cur.addAll(p)
         }
         flush()
@@ -104,7 +110,10 @@ object ImageCodes {
                 val url = cleanUrl(m.value)
                 val tpl = templateOf(url, lists)
                 if (tpl != null) {
-                    val known = tpl.names.map { n -> lists[n] ?: enumeratedCodes(n).ifEmpty { null } }
+                    val known = tpl.names.map { n ->
+                        if (n == GENERIC) genericCodes(lines, idx, lists, blocks).ifEmpty { null }
+                        else lists[n] ?: enumeratedCodes(n).ifEmpty { null }
+                    }
                     val codeLists = if (known.any { it == null }) assignBlocks(tpl, idx, known, blocks, usedBlocks) else known.map { it!! }
                     if (codeLists.any { it.isEmpty() }) missing.add(tpl)
                     else expand(tpl, codeLists).forEach { if (items.size < MAX_ITEMS) items.putIfAbsent(it.src, it) }
@@ -154,6 +163,11 @@ object ImageCodes {
             return Template(base + decodedPath, brackets, names)
         }
 
+        // A slot simply called "코드" / "code": …/N/코드.webp
+        GENERIC_SLOT.find(decodedPath)?.let {
+            if (CODE_NAME.find(decodedPath) == null) return Template(base + decodedPath, listOf(it.value), listOf(GENERIC))
+        }
+
         // Bare code names written into the path: …/의상코드/상황코드.webp
         val found = CODE_NAME.findAll(decodedPath)
             .map { it.value }
@@ -162,6 +176,36 @@ object ImageCodes {
         if (found.isEmpty()) return null
         val names = found.map { n -> lists.keys.firstOrNull { norm(it) == norm(n) } ?: n }
         return Template(base + decodedPath, found, names)
+    }
+
+    private const val GENERIC = "\u0000코드"
+    private val GENERIC_SLOT = Regex("""(?<=/)(코드|code|CODE|Code)(?=[./]|$)""")
+    // "최종코드=체위코드+단계코드": final codes are made by joining codes from two lists.
+    private val COMPOSE = Regex("""([가-힣A-Za-z]+)\s?(?:코드|code)\s*[=:]\s*([가-힣A-Za-z]+)\s?(?:코드|code)\s*\+\s*([가-힣A-Za-z]+)\s?(?:코드|code)""", RegexOption.IGNORE_CASE)
+
+    /** Codes for a slot just called "코드": every code list below the link, plus joined codes from a compose rule. */
+    private fun genericCodes(lines: List<String>, lineIdx: Int, lists: Map<String, List<Code>>, blocks: List<Block>): List<Code> {
+        val usedParts = HashSet<Int>()
+        val out = LinkedHashMap<String, Code>()
+        fun partList(part: String): List<Code>? {
+            lists.entries.firstOrNull { norm(it.key).startsWith(norm(part)) }?.let { return it.value }
+            val i = blocks.indices.firstOrNull { it !in usedParts && norm(blocks[it].heading).contains(norm(part)) } ?: return null
+            usedParts.add(i)
+            return blocks[i].codes
+        }
+        for (l in lines) {
+            val m = COMPOSE.find(l) ?: continue
+            val a = partList(m.groupValues[2]) ?: continue
+            val b = partList(m.groupValues[3]) ?: continue
+            for (x in a) for (y in b) {
+                val code = x.code + y.code
+                out.putIfAbsent(code, Code(code, listOf(x.desc, y.desc).filter { it.isNotBlank() }.joinToString(" ")))
+            }
+        }
+        val below = blocks.indices.filter { it !in usedParts && blocks[it].start > lineIdx }
+            .ifEmpty { blocks.indices.filter { it !in usedParts } }
+        for (i in below) for (c in blocks[i].codes) out.putIfAbsent(c.code, c)
+        return out.values.toList()
     }
 
     private fun norm(s: String) = s.replace(" ", "").replace("_", "").lowercase()
@@ -222,12 +266,18 @@ object ImageCodes {
 
     // "01 기본", "A1 웃음" — a short code, a space, then what it means.
     private val SPACE_PAIR = Regex("""^([0-9]{1,3}|[A-Za-z][A-Za-z0-9_]{0,7})\s+(\S.{0,30})$""")
+    private val NAME_CODE = Regex("""^([^:：=]{1,20}?)\s*[:：=]\s*([A-Za-z0-9_\-]{1,30})$""")
     private val ASCII_CODE = Regex("""^[A-Za-z0-9_\-]{1,30}$""")
 
     /** Lines that are clearly "code + meaning" pairs. Returns null when the line isn't one. */
     private fun parsePairs(raw: String): List<Code>? {
         val line = raw.trim()
         if (line.isEmpty()) return null
+        // "기본:0", "놀람,당황:5", "레제:REZE" — a name (may contain commas) then a plain code.
+        NAME_CODE.find(line)?.let {
+            val name = it.groupValues[1].trim()
+            if (!ASCII_CODE.matches(name)) return listOf(Code(it.groupValues[2], name))
+        }
         val keys = PAIR_KEY.findAll(line).toList()
         if (keys.size >= 2 || (keys.size == 1 && keys[0].range.first == 0 && line.length <= 60)) {
             return keys.mapIndexed { k, m ->

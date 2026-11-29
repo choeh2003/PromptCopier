@@ -28,6 +28,8 @@ object PromptTrim {
      * Code lists are often written below the output-format link. Keep going while the lines
      * look like headings or "code + meaning" entries, and stop at the last such entry.
      */
+    private val NAME_CODE_LINE = Regex("""^[^:：=]{1,20}[:：=]\s*[A-Za-z0-9_\-]{1,30}$""")
+
     private fun extendOverCodeLists(lines: List<String>, from: Int): Int {
         var lastCode = from
         var blanks = 0
@@ -36,7 +38,7 @@ object PromptTrim {
             val l = lines[i].trim()
             when {
                 l.isEmpty() -> { blanks++; if (blanks >= 3) break }
-                CODE_LINE.containsMatchIn(l) && l.length <= 80 -> { lastCode = i; blanks = 0 }
+                (CODE_LINE.containsMatchIn(l) || NAME_CODE_LINE.containsMatchIn(l)) && l.length <= 80 -> { lastCode = i; blanks = 0 }
                 l.length <= 20 -> blanks = 0          // a heading such as "이미지" or "## 상황코드"
                 else -> break                          // prose again: the list is over
             }

@@ -366,7 +366,7 @@ class GalleryActivity : Activity() {
     private fun askCodes(tpl: ImageCodes.Template) {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(8), dp(16), 0) }
         val boxes = tpl.names.map { name ->
-            col.addView(TextView(this).apply { text = name.trim('{', '}', '[', ']', '<', '>'); setTypeface(typeface, Typeface.BOLD) })
+            col.addView(TextView(this).apply { text = name.trim('{', '}', '[', ']', '<', '>', '\u0000'); setTypeface(typeface, Typeface.BOLD) })
             EditText(this).apply { hint = "쉼표로 구분 (예: 웃음, 슬픔)"; minLines = 1 }.also { col.addView(it) }
         }
         AlertDialog.Builder(this)
