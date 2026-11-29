@@ -334,7 +334,9 @@ class GalleryActivity : Activity() {
             .setMessage("이미지 주소 틀:\n${tpl.url}")
             .setView(col)
             .setPositiveButton("불러오기") { _, _ ->
-                val lists = boxes.map { b -> b.text.split(Regex("[,\\n/|]")).map { it.trim() }.filter { it.isNotEmpty() } }
+                val lists = boxes.map { b ->
+                    b.text.split(Regex("[,\\n/|]")).map { it.trim() }.filter { it.isNotEmpty() }.map { ImageCodes.Code(it, "") }
+                }
                 if (lists.all { it.isNotEmpty() }) show(ImageCodes.expand(tpl, lists), "출력 형식")
                 else toast("모든 칸에 코드를 적어 주세요")
             }
