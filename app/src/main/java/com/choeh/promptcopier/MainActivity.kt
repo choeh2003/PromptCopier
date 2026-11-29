@@ -77,6 +77,10 @@ class MainActivity : Activity() {
             if (u.isNotEmpty()) startActivity(Intent(this, FetchActivity::class.java).putExtra(FetchActivity.EXTRA_URL, u))
         }
 
+        header("보관함")
+        note("불러온 글을 [보관하기]로 저장하면 원본 글이 지워져도 프롬프트와 이미지가 남아요.")
+        button("보관함 열기") { startActivity(Intent(this, LibraryActivity::class.java)) }
+
         header("이미지 + 상황 코드 목록")
         button("이미지 목록 열기") {
             val u = testUrl.text.toString().trim()

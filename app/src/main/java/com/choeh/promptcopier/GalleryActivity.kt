@@ -9,6 +9,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -37,7 +38,7 @@ import java.util.concurrent.Executors
 
 /** Paste a link → shows every image in the post with the text (situation code) written next to it. */
 class GalleryActivity : Activity() {
-    data class Item(val src: String, val label: String, val video: Boolean)
+    data class Item(val src: String, val label: String, val video: Boolean, val orig: String = src)
 
     private val main = Handler(Looper.getMainLooper())
     private val pool = Executors.newFixedThreadPool(4)
@@ -61,6 +62,8 @@ class GalleryActivity : Activity() {
     private var phase = 0            // 0 = the post, 1 = the output-format link found in it
     private var formatUrl = ""
     private var pendingItems: List<Item> = emptyList()
+    private var pageTitle = ""
+    private var savedMode = false     // showing an entry from the 보관함 (no network needed)
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -80,8 +83,18 @@ class GalleryActivity : Activity() {
         bar.addView(urlBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bar.addView(Button(this).apply { text = "불러오기"; setOnClickListener { loadFromBox() } })
         bar.addView(Button(this).apply {
-            text = "설정"
-            setOnClickListener { startActivity(Intent(this@GalleryActivity, MainActivity::class.java)) }
+            text = "메뉴"
+            setOnClickListener { v ->
+                val menu = android.widget.PopupMenu(this@GalleryActivity, v)
+                menu.menu.add(0, 1, 0, "보관함")
+                menu.menu.add(0, 2, 1, "설정")
+                menu.setOnMenuItemClickListener {
+                    val target = if (it.itemId == 1) LibraryActivity::class.java else MainActivity::class.java
+                    startActivity(Intent(this@GalleryActivity, target))
+                    true
+                }
+                menu.show()
+            }
         })
         root.addView(bar)
 
@@ -114,7 +127,8 @@ class GalleryActivity : Activity() {
             .also { actions.addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
         action("코드 전체 복사") { copyAll(false) }
         action("코드+주소 복사") { copyAll(true) }
-        action("전부 저장") { saveAll() }
+        action("사진첩 저장") { saveAll() }
+        action("보관하기") { archive() }
         root.addView(actions)
 
         info = TextView(this).apply { setPadding(dp(12), dp(4), dp(12), dp(4)); textSize = 13f }
@@ -149,13 +163,15 @@ class GalleryActivity : Activity() {
         setContentView(root)
 
         val shared = if (intent?.action == Intent.ACTION_SEND) intent.getStringExtra(Intent.EXTRA_TEXT) else intent?.getStringExtra("url")
-        Extractor.findUrl(shared)?.let { triedClipboard = true; urlBox.setText(it); load(it) }
+        val savedId = intent?.getStringExtra("saved")
+        if (savedId != null) { triedClipboard = true; openSaved(savedId) }
+        else Extractor.findUrl(shared)?.let { triedClipboard = true; urlBox.setText(it); load(it) }
         if (pageUrl.isEmpty()) info.text = "링크를 복사해 두고 앱을 열면 프롬프트 복사 + 이미지 목록을 한 번에 보여줘요.\n처음이면 [설정]에서 권한부터 켜 주세요."
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) return
+        if (!hasFocus || savedMode) return
         if (triedClipboard && pageUrl.isNotEmpty() && items.isEmpty() && prompt.isEmpty()) return
         triedClipboard = true
         val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
@@ -170,6 +186,7 @@ class GalleryActivity : Activity() {
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
+        intent?.getStringExtra("saved")?.let { openSaved(it); return }
         val shared = if (intent?.action == Intent.ACTION_SEND) intent.getStringExtra(Intent.EXTRA_TEXT) else intent?.getStringExtra("url")
         Extractor.findUrl(shared)?.let { if (it != pageUrl) { urlBox.setText(it); load(it) } }
     }
@@ -189,6 +206,8 @@ class GalleryActivity : Activity() {
 
     private fun load(url: String) {
         pageUrl = url
+        savedMode = false
+        pageTitle = ""
         phase = 0
         pendingItems = emptyList()
         token++
@@ -219,6 +238,7 @@ class GalleryActivity : Activity() {
             val o = try { JSONObject(JSONTokener(raw).nextValue() as String) } catch (e: Exception) { null }
             val r = try { o?.let { Extractor.fromRendered(it.toString()) } } catch (e: Exception) { null }
             val blocked = o != null && o.optString("main").isBlank() && Web.looksBlocked(o.optString("body"))
+            if (o != null && pageTitle.isEmpty()) pageTitle = o.optString("title")
             when {
                 o == null -> { info.text = "페이지를 읽지 못했어요" }
                 blocked && tries < 5 -> main.postDelayed({ extract(t, tries + 1) }, 2500)
@@ -413,6 +433,12 @@ class GalleryActivity : Activity() {
     }
 
     private fun fetchBytes(src: String): Pair<ByteArray, String?> {
+        if (src.startsWith("file:")) {
+            val f = java.io.File(Uri.parse(src).path ?: throw Exception("bad path"))
+            val ext = f.extension.lowercase()
+            val type = when (ext) { "jpg", "jpeg" -> "image/jpeg"; "mp4" -> "video/mp4"; "img" -> null; else -> "image/$ext" }
+            return f.readBytes() to type
+        }
         val c = URL(src).openConnection() as HttpURLConnection
         c.connectTimeout = 15000
         c.readTimeout = 30000
@@ -433,8 +459,8 @@ class GalleryActivity : Activity() {
             .setItems(choices) { _, which ->
                 when (which) {
                     0 -> copy(item.label.ifBlank { "" }, "코드")
-                    1 -> copy(item.src, "주소")
-                    2 -> copy("${item.label}: ${item.src}", "코드+주소")
+                    1 -> copy(item.orig, "주소")
+                    2 -> copy("${item.label}: ${item.orig}", "코드+주소")
                     3 -> save(listOf(i to item))
                 }
             }
@@ -451,7 +477,7 @@ class GalleryActivity : Activity() {
         if (items.isEmpty()) { toast("먼저 링크를 불러와 주세요"); return }
         val text = items.mapIndexed { i, it ->
             val code = it.label.ifBlank { "#${i + 1}" }
-            if (withUrl) "$code: ${it.src}" else code
+            if (withUrl) "$code: ${it.orig}" else code
         }.joinToString("\n")
         copy(text, if (withUrl) "코드+주소 목록" else "코드 목록")
     }
@@ -490,6 +516,49 @@ class GalleryActivity : Activity() {
                 }
             }
             main.post { toast("${ok}개 저장했어요 (사진첩 › PromptCopier)") }
+        }
+    }
+
+    private fun openSaved(id: String) {
+        val e = Archive.get(this, id)
+        if (e == null) { toast("보관함에서 찾을 수 없어요"); return }
+        token++
+        main.removeCallbacksAndMessages(null)
+        web.stopLoading()
+        savedMode = true
+        pageUrl = e.url
+        pageTitle = e.title
+        urlBox.setText(e.url)
+        loginBtn.visibility = View.GONE
+        prompt = e.prompt
+        promptText.text = e.prompt
+        promptStatus.text = "📦 보관함 · ${e.title.ifBlank { "프롬프트" }} (${e.prompt.length}자)"
+        if (e.items.isEmpty()) { items = emptyList(); grid.removeAllViews(); info.text = "📦 보관함 · 이미지 없음" }
+        else show(e.items, "📦 보관함")
+    }
+
+    private fun archiveTitle(): String {
+        Regex("""(?m)^\s*(이름|캐릭터\s*이름|name)\s*[:：]\s*(.+)$""", RegexOption.IGNORE_CASE).find(prompt)
+            ?.groupValues?.get(2)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it.take(40) }
+        return pageTitle.ifBlank { pageUrl }.take(60)
+    }
+
+    private fun archive() {
+        if (savedMode) { toast("이미 보관함에 있는 글이에요"); return }
+        if (prompt.isBlank() && items.isEmpty()) { toast("먼저 링크를 불러와 주세요"); return }
+        val list = items
+        val title = archiveTitle()
+        val url = pageUrl
+        val text = prompt
+        toast("보관 중… 이미지 ${list.size}개")
+        pool.execute {
+            val (ok, total) = Archive.save(this, url, title, text, list, { fetchBytes(it) }) { done, n ->
+                if (done % 5 == 0 || done == n) main.post { if (!savedMode) info.text = "보관 중… $done/$n" }
+            }
+            main.post {
+                info.text = "📦 보관함에 저장했어요 · 이미지 $ok/$total"
+                toast(if (ok == total) "보관함에 저장했어요" else "저장했어요 (이미지 ${total - ok}개는 못 받았어요)")
+            }
         }
     }
 

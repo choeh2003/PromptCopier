@@ -136,7 +136,7 @@ object Extractor {
                 } catch(e) {}
               }
               var n = document.getElementById('__NEXT_DATA__');
-              return JSON.stringify({ sel: t, main: m, next: n ? n.textContent : '', body: document.body ? document.body.innerText : '' });
+              return JSON.stringify({ sel: t, main: m, next: n ? n.textContent : '', body: document.body ? document.body.innerText : '', title: document.title || '' });
             })()
         """.trimIndent()
     }

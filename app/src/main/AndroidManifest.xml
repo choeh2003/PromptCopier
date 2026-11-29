@@ -51,6 +51,11 @@
         </activity>
 
         <activity
+            android:name=".LibraryActivity"
+            android:exported="false"
+            android:label="보관함" />
+
+        <activity
             android:name=".LoginActivity"
             android:exported="false"
             android:label="사이트 로그인" />
