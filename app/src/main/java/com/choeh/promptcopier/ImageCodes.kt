@@ -55,6 +55,7 @@ object ImageCodes {
             cur = ArrayList(); start = -1
         }
         for ((i, l) in lines.withIndex()) {
+            if (l.isBlank()) continue   // boards put a blank line between every line; it doesn't end the list
             if (l.contains("http")) { flush(); continue }
             val p = parsePairs(l.replace(BULLET, ""))
             if (p == null || p.isEmpty() || !p.all { ASCII_CODE.matches(it.code) }) { flush(); continue }
@@ -190,9 +191,16 @@ object ImageCodes {
                 // Lines right below the heading.
                 var j = i + 1
                 var taken = 0
+                var blanks = 0
                 while (j < lines.size && taken < 300) {
                     val l = lines[j]
-                    if (l.isBlank()) { if (taken > 0 || codes.isNotEmpty()) break; j++; continue }
+                    if (l.isBlank()) {
+                        blanks++
+                        if (blanks >= 3 && (taken > 0 || codes.isNotEmpty())) break
+                        j++
+                        continue
+                    }
+                    blanks = 0
                     if (l.contains("http")) break
                     if (Regex("""^\s*(#|\[|【|<)""").containsMatchIn(l) && !BULLET.containsMatchIn(l)) break  // next heading
                     val other = CODE_NAME.find(l)
