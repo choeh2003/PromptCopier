@@ -5,42 +5,54 @@ import android.net.Uri
 /**
  * Finds the images a prompt's output format refers to, with their situation codes.
  *
- * Two shapes are handled:
- *  1. A list of image links, each with its code:   웃음: https://…/a.png   ·   ![웃음](https://…)   ·   <img src="https://…"> 웃음
- *  2. A link template plus a list of codes:        <img src="https://…/{상황코드}.png">   +   상황코드: 웃음, 슬픔, 화남
- *     → one image per code.
+ *  1. Link template whose path uses code names, plus the code lists:
+ *       ![](https://…/의상코드/상황코드.webp)   +   의상코드: 교복, 잠옷   +   상황코드: 웃음, 슬픔
+ *     → one image per combination (교복/웃음, 교복/슬픔, 잠옷/웃음 …).
+ *     Bracketed placeholders work too: …/{상황}.png, …/[code].png, …/<emotion>.png
+ *  2. A list of image links, each with its code:  웃음: https://…/a.png  ·  ![웃음](https://…)
+ *  3. A link to a page that holds the images (followed by the gallery screen).
  */
 object ImageCodes {
-    data class Result(val items: List<GalleryActivity.Item>, val templates: List<String>, val formatLinks: List<String>)
+    /** [slots] are the exact pieces of [url] to swap out; [names] are how they are shown to the person. */
+    data class Template(val url: String, val slots: List<String>, val names: List<String>)
+
+    data class Result(
+        val items: List<GalleryActivity.Item>,
+        val missing: List<Template>,      // templates whose code lists were not found
+        val formatLinks: List<String>
+    )
+
+    private const val MAX_ITEMS = 600
 
     private val RAW_URL = Regex("""https?://[^\s"'`]+""")
-    private val PLACEHOLDER = Regex("""\{\{?[^{}/]{1,40}\}?\}|\[[^\[\]/]{1,40}]|<[^<>/]{1,40}>|%s|\$\{[^}]{1,40}\}|\([^()/]{1,40}\)""")
+    private val PLACEHOLDER = Regex("""\{\{?[^{}/]{1,40}\}?\}|\[[^\[\]/]{1,40}]|<[^<>/]{1,40}>|%s|\$\{[^}]{1,40}\}""")
     private val IMAGE_EXT = Regex("""\.(png|jpe?g|gif|webp|avif|bmp)(\?|#|$)""", RegexOption.IGNORE_CASE)
-    // Hosts that serve the image file itself (not a page around it).
     private val IMAGE_HOST = Regex(
-        """://(i\.imgur\.com|[a-z0-9-]*\.?namu\.la|i\.ibb\.co|i\.postimg\.cc|files\.catbox\.moe|cdn\.discordapp\.com|media\.discordapp\.net|lh\d\.googleusercontent\.com|i\.pinimg\.com|i\.redd\.it|pbs\.twimg\.com|res\.cloudinary\.com|ik\.imagekit\.io)/""",
+        """://(i\.imgur\.com|[a-z0-9-]*\.?namu\.la|i\.ibb\.co|i\.postimg\.cc|files\.catbox\.moe|cdn\.discordapp\.com|media\.discordapp\.net|lh\d\.googleusercontent\.com|i\.pinimg\.com|i\.redd\.it|pbs\.twimg\.com|res\.cloudinary\.com|ik\.imagekit\.io|[a-z0-9-]+\.r2\.dev)/""",
         RegexOption.IGNORE_CASE
     )
-    // Words that mark the output-format part of a prompt.
     private val FORMAT_HINT = Regex("""(출력|양식|형식|output|format|이미지\s*(코드|링크|목록|모음))""", RegexOption.IGNORE_CASE)
-    private val MD_IMG = Regex("""!?\[([^\]]{1,60})]\((https?://[^)\s]+)\)""")
-    private val CODE_HEAD = Regex(
-        """(상황\s*코드|이미지\s*코드|코드\s*(목록|리스트)|상황\s*(목록|리스트)?|감정\s*(목록|리스트)?|표정\s*(목록|리스트)?|emotions?|codes?|tags?|keywords?)\s*[:：=]""",
-        RegexOption.IGNORE_CASE
-    )
+    // Names of code lists: 상황코드, 의상코드, 표정코드, 감정 코드, emotion_code …
+    private val CODE_NAME = Regex("""[가-힣A-Za-z_]{1,10}\s?(코드|code)""", RegexOption.IGNORE_CASE)
+    private val NOT_A_LIST_NAME = Regex("""^(출력|이미지|형식|양식|상황에\s?맞는|해당)""")
+    private val MD_IMG = Regex("""!?\[([^\]]{0,60})]\((https?://[^)\s]+)\)""")
     private val BULLET = Regex("""^\s*([-*•·▶▷○●]|\d+[.)])\s*""")
 
     fun parse(text: String): Result {
         val lines = text.lines()
+        val lists = findNamedLists(lines)
         val items = LinkedHashMap<String, GalleryActivity.Item>()
-        val templates = LinkedHashSet<String>()
+        val missing = ArrayList<Template>()
         val formatLinks = LinkedHashSet<String>()
 
         lines.forEachIndexed { idx, line ->
             for (m in RAW_URL.findAll(line)) {
                 val url = cleanUrl(m.value)
-                if (PLACEHOLDER.containsMatchIn(url.substringAfter("://").substringAfter('/'))) {
-                    templates.add(url)
+                val tpl = templateOf(url, lists)
+                if (tpl != null) {
+                    val codeLists = tpl.names.map { lists[it] ?: enumeratedCodes(it) }
+                    if (codeLists.any { it.isEmpty() }) missing.add(tpl)
+                    else expand(tpl, codeLists).forEach { if (items.size < MAX_ITEMS) items.putIfAbsent(it.src, it) }
                     continue
                 }
                 if (!looksImage(url)) {
@@ -48,39 +60,116 @@ object ImageCodes {
                     if (FORMAT_HINT.containsMatchIn(near)) formatLinks.add(url)
                     continue
                 }
-                if (items.containsKey(url)) continue
-                items[url] = GalleryActivity.Item(url, labelFor(line, url, lines, idx), false)
+                if (!items.containsKey(url)) items[url] = GalleryActivity.Item(url, labelFor(line, url, lines, idx), false)
             }
         }
-
-        if (templates.isNotEmpty()) {
-            val codes = findCodes(lines)
-            for (tpl in templates) {
-                val ph = PLACEHOLDER.findAll(tpl.substringAfter("://")).lastOrNull()?.value ?: continue
-                val own = enumeratedCodes(ph)
-                for (code in (if (own.isNotEmpty()) own else codes)) {
-                    val url = tpl.replace(ph, Uri.encode(code))
-                    if (!items.containsKey(url)) items[url] = GalleryActivity.Item(url, code, false)
-                }
-            }
-        }
-        return Result(items.values.toList(), templates.toList(), formatLinks.toList())
+        return Result(items.values.toList(), missing, formatLinks.toList())
     }
 
-    /** Builds images for a template with codes the person typed in. */
-    fun expand(template: String, codes: List<String>): List<GalleryActivity.Item> {
-        val ph = PLACEHOLDER.findAll(template.substringAfter("://")).lastOrNull()?.value ?: return emptyList()
-        return codes.map { GalleryActivity.Item(template.replace(ph, Uri.encode(it)), it, false) }
+    /** One image per combination of codes, in the order the slots appear in the link. */
+    fun expand(tpl: Template, codeLists: List<List<String>>): List<GalleryActivity.Item> {
+        var combos: List<List<String>> = listOf(emptyList())
+        for (codes in codeLists) {
+            combos = combos.flatMap { prev -> codes.map { prev + it } }
+            if (combos.size > MAX_ITEMS) { combos = combos.take(MAX_ITEMS); break }
+        }
+        return combos.map { combo ->
+            var url = tpl.url
+            tpl.slots.forEachIndexed { i, slot -> url = url.replace(slot, Uri.encode(combo[i])) }
+            GalleryActivity.Item(url, combo.joinToString(" / "), false)
+        }
+    }
+
+    private fun templateOf(url: String, lists: Map<String, List<String>>): Template? {
+        val path = url.substringAfter("://").substringAfter('/', "")
+        if (path.isEmpty()) return null
+        val decodedPath = Uri.decode(path)
+        val base = url.substring(0, url.length - path.length)
+
+        // Bracketed placeholders: {상황}, [code], <emotion> …
+        val brackets = PLACEHOLDER.findAll(decodedPath).map { it.value }.toList()
+        if (brackets.isNotEmpty()) {
+            val names = brackets.map { ph ->
+                val inner = ph.trim('{', '}', '[', ']', '<', '>', '$', ' ')
+                lists.keys.firstOrNull { norm(it) == norm(inner) } ?: ph
+            }
+            return Template(base + decodedPath, brackets, names)
+        }
+
+        // Bare code names written into the path: …/의상코드/상황코드.webp
+        val found = CODE_NAME.findAll(decodedPath)
+            .map { it.value }
+            .filter { !NOT_A_LIST_NAME.containsMatchIn(it) }
+            .toList()
+        if (found.isEmpty()) return null
+        val names = found.map { n -> lists.keys.firstOrNull { norm(it) == norm(n) } ?: n }
+        return Template(base + decodedPath, found, names)
+    }
+
+    private fun norm(s: String) = s.replace(" ", "").replace("_", "").lowercase()
+
+    /** "상황코드: 웃음, 슬픔" or a heading "[상황코드]" followed by one code per line. */
+    private fun findNamedLists(lines: List<String>): Map<String, List<String>> {
+        val out = LinkedHashMap<String, List<String>>()
+        for ((i, line) in lines.withIndex()) {
+            for (m in CODE_NAME.findAll(line)) {
+                val name = m.value
+                if (NOT_A_LIST_NAME.containsMatchIn(name)) continue
+                if (out.keys.any { norm(it) == norm(name) }) continue
+                var after = line.substring(m.range.last + 1)
+                after = after.replace(Regex("""^\s*(\([^)]*\))?\s*(목록|리스트|종류|list)?\s*(\([^)]*\))?\s*[\])】>」』*]*\s*"""), "")
+                val rest: String = when {
+                    after.isEmpty() -> ""
+                    after[0] in ":：=" -> after.substring(1).trim()
+                    else -> continue  // just a mention inside a sentence
+                }
+                if (rest.contains("http")) continue
+                val codes = LinkedHashSet<String>()
+                if (rest.isNotEmpty()) {
+                    var parts = rest.split(Regex("""[,/|、，;]"""))
+                    if (parts.size == 1) {
+                        val words = rest.split(Regex("""\s+"""))
+                        if (words.size >= 3) parts = words
+                    }
+                    parts.map { cleanCode(it) }.filter { it.isNotEmpty() }.forEach { codes.add(it) }
+                }
+                // Lines right below the heading (bullets or one code per line).
+                var j = i + 1
+                var taken = 0
+                while (j < lines.size && taken < 300) {
+                    val l = lines[j]
+                    if (l.isBlank()) { if (taken > 0 || codes.isNotEmpty()) break; j++; continue }
+                    if (l.contains("http")) break
+                    val other = CODE_NAME.find(l)
+                    if (other != null && norm(other.value) != norm(name) &&
+                        Regex("""^\s*[\[【<]?\s*""" + Regex.escape(other.value)).containsMatchIn(l)
+                    ) break
+                    val isBullet = BULLET.containsMatchIn(l)
+                    val stripped = l.replace(BULLET, "").trim()
+                    if (!isBullet && stripped.length > 40) break
+                    stripped.split(Regex("""[,/|、，;]""")).map { cleanCode(it) }.filter { it.isNotEmpty() }.forEach { codes.add(it) }
+                    taken++
+                    j++
+                }
+                if (codes.isNotEmpty()) out[name] = codes.toList()
+            }
+        }
+        return out
+    }
+
+    /** {웃음|슬픔|화남} style placeholders already list their codes. */
+    private fun enumeratedCodes(ph: String): List<String> {
+        val inner = ph.trim('{', '}', '[', ']', '<', '>', '$', ' ')
+        if (!Regex("""[|,]""").containsMatchIn(inner)) return emptyList()
+        return inner.split('|', ',').map { cleanCode(it) }.filter { it.isNotEmpty() }
     }
 
     private fun cleanUrl(u: String): String {
         var s = u
-        val hasAngle = s.substringAfter("://").contains('<')
         while (s.isNotEmpty() && s.last() in ").,;!>]}") {
-            if (s.last() == '>' && hasAngle && s.count { it == '<' } >= s.count { it == '>' }) break
-            if (s.last() == ')' && s.count { it == '(' } >= s.count { it == ')' }) break
-            if (s.last() == ']' && s.count { it == '[' } >= s.count { it == ']' }) break
-            if (s.last() == '}' && s.count { it == '{' } >= s.count { it == '}' }) break
+            val c = s.last()
+            val open = when (c) { ')' -> '('; ']' -> '['; '}' -> '{'; '>' -> '<'; else -> null }
+            if (open != null && s.count { it == open } >= s.count { it == c }) break
             s = s.dropLast(1)
         }
         return s
@@ -108,46 +197,10 @@ object ImageCodes {
         return Uri.decode(url.substringBefore('?').substringAfterLast('/').substringBeforeLast('.'))
     }
 
-    /** {웃음|슬픔|화남} or [웃음/슬픔] style placeholders already list the codes. */
-    private fun enumeratedCodes(ph: String): List<String> {
-        val inner = ph.trim('{', '}', '[', ']', '<', '>', '(', ')', '$', ' ')
-        if (!Regex("""[|,]""").containsMatchIn(inner)) return emptyList()
-        return inner.split('|', ',').map { cleanCode(it) }.filter { it.isNotEmpty() }
-    }
-
-    private fun findCodes(lines: List<String>): List<String> {
-        val out = LinkedHashSet<String>()
-        for ((i, line) in lines.withIndex()) {
-            val m = CODE_HEAD.find(line) ?: continue
-            val after = line.substring(m.range.last + 1).trim()
-            if (after.isNotEmpty() && !after.contains("http")) {
-                after.split(Regex("""[,/|、，;]|\s{2,}""")).let { parts ->
-                    val list = if (parts.size == 1) after.split(Regex("""\s+""")) else parts
-                    list.map { cleanCode(it) }.filter { it.isNotEmpty() }.forEach { out.add(it) }
-                }
-            }
-            // Bullet / one-per-line list right below the heading.
-            var j = i + 1
-            var taken = 0
-            while (j < lines.size && taken < 200) {
-                val l = lines[j]
-                if (l.isBlank()) { if (taken > 0) break; j++; continue }
-                if (l.contains("http") || CODE_HEAD.containsMatchIn(l)) break
-                val isBullet = BULLET.containsMatchIn(l)
-                val stripped = l.replace(BULLET, "").trim()
-                if (!isBullet && stripped.length > 30) break
-                stripped.split(Regex("""[,/|、，;]""")).map { cleanCode(it) }.filter { it.isNotEmpty() }.forEach { out.add(it) }
-                taken++
-                j++
-            }
-        }
-        return out.toList()
-    }
-
     private fun cleanCode(s: String): String {
         var t = s.trim().trim('"', '\'', '`', '[', ']', '{', '}', '<', '>', '(', ')', '.', ' ')
-        // "smile(웃을 때)", "smile - 웃음", "smile: 웃음" → "smile"
-        t = t.split(Regex("""\s*[(（:：]\s*|\s+[-–—]\s+""")).first().trim()
+        // "smile(웃을 때)", "smile - 웃음", "smile: 웃음", "smile = 웃음" → "smile"
+        t = t.split(Regex("""\s*[(（:：=]\s*|\s+[-–—]\s+""")).first().trim()
         return if (t.length in 1..30 && !t.contains(' ')) t else ""
     }
 }

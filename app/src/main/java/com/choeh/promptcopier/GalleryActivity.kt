@@ -241,7 +241,11 @@ class GalleryActivity : Activity() {
                             followFormat(t, found.formatLinks.first())
                         }
                         found.items.isNotEmpty() -> show(found.items, "출력 형식")
-                        else -> pageImages(t, found.templates.firstOrNull())
+                        found.missing.isNotEmpty() -> {
+                            info.text = "출력 양식 주소는 찾았는데 코드 목록을 못 찾았어요"
+                            askCodes(found.missing.first())
+                        }
+                        else -> pageImages(t, null)
                     }
                 }
             }
@@ -270,13 +274,13 @@ class GalleryActivity : Activity() {
             when {
                 parsed.items.isNotEmpty() -> show(parsed.items, "출력 양식 링크")
                 tries < 3 -> main.postDelayed({ extractFormat(t, tries + 1) }, 2500)
-                else -> formatPageImages(t, parsed.templates.firstOrNull())
+                else -> formatPageImages(t, parsed.missing.firstOrNull())
             }
             Unit
         }
     }
 
-    private fun formatPageImages(t: Int, template: String?) {
+    private fun formatPageImages(t: Int, template: ImageCodes.Template?) {
         web.evaluateJavascript(JS) { raw ->
             if (t != token) return@evaluateJavascript
             val o = try { JSONObject(JSONTokener(raw).nextValue() as String) } catch (e: Exception) { null }
@@ -304,7 +308,7 @@ class GalleryActivity : Activity() {
     }
 
     /** Fallback when the output format has no image links: images placed in the post itself. */
-    private fun pageImages(t: Int, template: String?) {
+    private fun pageImages(t: Int, template: ImageCodes.Template?) {
         web.evaluateJavascript(JS) { raw ->
             if (t != token) return@evaluateJavascript
             val o = try { JSONObject(JSONTokener(raw).nextValue() as String) } catch (e: Exception) { null }
@@ -318,16 +322,21 @@ class GalleryActivity : Activity() {
         }
     }
 
-    /** The output format has a link template like …/{상황코드}.png but no code list was found: let the person type the codes. */
-    private fun askCodes(template: String) {
-        val box = EditText(this).apply { hint = "예: 웃음, 슬픔, 화남"; minLines = 2 }
+    /** A link template was found but not its code lists: let the person type the codes for each slot. */
+    private fun askCodes(tpl: ImageCodes.Template) {
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(8), dp(16), 0) }
+        val boxes = tpl.names.map { name ->
+            col.addView(TextView(this).apply { text = name.trim('{', '}', '[', ']', '<', '>'); setTypeface(typeface, Typeface.BOLD) })
+            EditText(this).apply { hint = "쉼표로 구분 (예: 웃음, 슬픔)"; minLines = 1 }.also { col.addView(it) }
+        }
         AlertDialog.Builder(this)
-            .setTitle("상황 코드를 찾지 못했어요")
-            .setMessage("이미지 주소 틀은 찾았어요:\n$template\n\n코드를 쉼표로 적으면 이미지를 모두 불러와요.")
-            .setView(box)
+            .setTitle("코드 목록을 적어 주세요")
+            .setMessage("이미지 주소 틀:\n${tpl.url}")
+            .setView(col)
             .setPositiveButton("불러오기") { _, _ ->
-                val codes = box.text.split(Regex("[,\\n/|]")).map { it.trim() }.filter { it.isNotEmpty() }
-                if (codes.isNotEmpty()) show(ImageCodes.expand(template, codes), "출력 형식")
+                val lists = boxes.map { b -> b.text.split(Regex("[,\\n/|]")).map { it.trim() }.filter { it.isNotEmpty() } }
+                if (lists.all { it.isNotEmpty() }) show(ImageCodes.expand(tpl, lists), "출력 형식")
+                else toast("모든 칸에 코드를 적어 주세요")
             }
             .setNegativeButton("닫기", null)
             .show()
