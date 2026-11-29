@@ -206,56 +206,81 @@ class GalleryActivity : Activity() {
         return if (host.endsWith("arca.live")) "https://arca.live/u/login" else url
     }
 
+    /** Reads the post text first: copies the prompt and builds the image list from its output format. */
     private fun extract(t: Int, tries: Int) {
         if (t != token || isFinishing) return
-        web.evaluateJavascript(JS) { raw ->
+        web.evaluateJavascript(Extractor.renderScript(Store.selectorFor(this, pageUrl))) { raw ->
             if (t != token) return@evaluateJavascript
             val o = try { JSONObject(JSONTokener(raw).nextValue() as String) } catch (e: Exception) { null }
-            if (o == null) {
-                info.text = "페이지를 읽지 못했어요"
-                return@evaluateJavascript
-            }
-            val list = o.optJSONArray("items")
-            val found = (0 until (list?.length() ?: 0)).map {
-                val x = list!!.getJSONObject(it)
-                Item(x.optString("src"), x.optString("label"), x.optBoolean("video"))
-            }
+            val r = try { o?.let { Extractor.fromRendered(it.toString()) } } catch (e: Exception) { null }
+            val blocked = o != null && o.optString("main").isBlank() && Web.looksBlocked(o.optString("body"))
             when {
-                o.optBoolean("blocked") && tries < 5 -> main.postDelayed({ extract(t, tries + 1) }, 2500)
-                o.optBoolean("blocked") -> {
+                o == null -> { info.text = "페이지를 읽지 못했어요" }
+                blocked && tries < 5 -> main.postDelayed({ extract(t, tries + 1) }, 2500)
+                blocked -> {
                     info.text = "사이트가 막았어요. 로그인이 필요할 수 있어요. 로그인 후 돌아오면 다시 불러와요."
                     promptStatus.text = "프롬프트: 사이트가 막음"
                     loginBtn.visibility = View.VISIBLE
                 }
-                found.isEmpty() && tries < 3 -> main.postDelayed({ extract(t, tries + 1) }, 2500)
-                found.isEmpty() -> { info.text = "이미지를 찾지 못했어요"; grabPrompt(t) }
-                else -> { show(found); grabPrompt(t) }
+                (r == null || r.text.length < 30) && tries < 3 -> main.postDelayed({ extract(t, tries + 1) }, 2500)
+                r == null || r.text.isBlank() -> {
+                    promptStatus.text = "프롬프트: 찾지 못했어요"
+                    pageImages(t, null)
+                }
+                else -> {
+                    usePrompt(r!!.text)
+                    val found = ImageCodes.parse(r!!.text)
+                    if (found.items.isNotEmpty()) show(found.items, "출력 형식")
+                    else pageImages(t, found.templates.firstOrNull())
+                }
             }
             Unit
         }
     }
 
-    private fun grabPrompt(t: Int) {
-        web.evaluateJavascript(Extractor.renderScript(Store.selectorFor(this, pageUrl))) { raw ->
+    private fun usePrompt(full: String) {
+        val text = PromptTrim.apply(this, full)
+        prompt = text
+        Store.copyOwn(this, text)
+        Store.addHistory(this, pageUrl, text)
+        promptStatus.text = "프롬프트 ${text.length}자 복사됨 ✅"
+        promptText.text = text
+    }
+
+    /** Fallback when the output format has no image links: images placed in the post itself. */
+    private fun pageImages(t: Int, template: String?) {
+        web.evaluateJavascript(JS) { raw ->
             if (t != token) return@evaluateJavascript
-            val r = try { Extractor.fromRendered(JSONTokener(raw).nextValue() as String) } catch (e: Exception) { null }
-            if (r == null || r.text.isBlank()) {
-                promptStatus.text = "프롬프트: 찾지 못했어요"
-                return@evaluateJavascript
+            val o = try { JSONObject(JSONTokener(raw).nextValue() as String) } catch (e: Exception) { null }
+            val list = o?.optJSONArray("items")
+            val found = (0 until (list?.length() ?: 0)).map {
+                val x = list!!.getJSONObject(it)
+                Item(x.optString("src"), x.optString("label"), x.optBoolean("video"))
             }
-            val text = PromptTrim.apply(this, r.text)
-            prompt = text
-            Store.copyOwn(this, text)
-            Store.addHistory(this, pageUrl, text)
-            promptStatus.text = "프롬프트 ${text.length}자 복사됨 ✅"
-            promptText.text = text
+            if (found.isNotEmpty()) show(found, "글 속") else info.text = "출력 형식에서 이미지 링크를 찾지 못했어요"
+            if (template != null) askCodes(template)
         }
     }
 
-    private fun show(list: List<Item>) {
+    /** The output format has a link template like …/{상황코드}.png but no code list was found: let the person type the codes. */
+    private fun askCodes(template: String) {
+        val box = EditText(this).apply { hint = "예: 웃음, 슬픔, 화남"; minLines = 2 }
+        AlertDialog.Builder(this)
+            .setTitle("상황 코드를 찾지 못했어요")
+            .setMessage("이미지 주소 틀은 찾았어요:\n$template\n\n코드를 쉼표로 적으면 이미지를 모두 불러와요.")
+            .setView(box)
+            .setPositiveButton("불러오기") { _, _ ->
+                val codes = box.text.split(Regex("[,\\n/|]")).map { it.trim() }.filter { it.isNotEmpty() }
+                if (codes.isNotEmpty()) show(ImageCodes.expand(template, codes), "출력 형식")
+            }
+            .setNegativeButton("닫기", null)
+            .show()
+    }
+
+    private fun show(list: List<Item>, source: String) {
         items = list
         val labeled = list.count { it.label.isNotBlank() }
-        info.text = "이미지 ${list.size}개 · 코드 있는 것 ${labeled}개   (눌러서 복사/저장)"
+        info.text = "$source 이미지 ${list.size}개 · 코드 있는 것 ${labeled}개   (눌러서 복사/저장)"
         grid.removeAllViews()
         var row: LinearLayout? = null
         list.forEachIndexed { i, item ->
