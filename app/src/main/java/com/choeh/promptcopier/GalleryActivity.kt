@@ -41,7 +41,9 @@ class GalleryActivity : Activity() {
     data class Item(val src: String, val label: String, val video: Boolean, val orig: String = src)
 
     private val main = Handler(Looper.getMainLooper())
-    private val pool = Executors.newFixedThreadPool(4)
+    private val pool = Executors.newFixedThreadPool(3)
+    private val saver = Executors.newSingleThreadExecutor()
+    private var absentCount = 0
     private val cache = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.byteCount
     }
@@ -50,6 +52,7 @@ class GalleryActivity : Activity() {
     private lateinit var info: TextView
     private lateinit var grid: LinearLayout
     private lateinit var loginBtn: Button
+    private lateinit var retryBtn: Button
     private lateinit var promptStatus: TextView
     private lateinit var promptText: TextView
     private var prompt = ""
@@ -141,6 +144,8 @@ class GalleryActivity : Activity() {
             }
         }
         root.addView(loginBtn)
+        retryBtn = Button(this).apply { text = "못 받은 이미지 다시 받기"; visibility = View.GONE }
+        root.addView(retryBtn)
 
         grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(6), 0, dp(6), dp(24)) }
         val scrollContent = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -208,6 +213,7 @@ class GalleryActivity : Activity() {
         pageUrl = url
         savedMode = false
         pageTitle = ""
+        retryBtn.visibility = View.GONE
         phase = 0
         pendingItems = emptyList()
         token++
@@ -366,6 +372,7 @@ class GalleryActivity : Activity() {
 
     private fun show(list: List<Item>, source: String) {
         items = list
+        absentCount = 0
         val labeled = list.count { it.label.isNotBlank() }
         info.text = "$source 이미지 ${list.size}개 · 코드 있는 것 ${labeled}개   (눌러서 복사/저장)"
         grid.removeAllViews()
@@ -404,15 +411,16 @@ class GalleryActivity : Activity() {
         }
         box.addView(label)
         box.setOnClickListener { options(i, item) }
-        loadThumb(item, img, label)
+        loadThumb(item, img, label, box)
         return box
     }
 
-    private fun loadThumb(item: Item, iv: ImageView, label: TextView) {
+    private fun loadThumb(item: Item, iv: ImageView, label: TextView, box: View) {
         cache.get(item.src)?.let { iv.setImageBitmap(it); return }
         if (item.video) return
         val t = token
         pool.execute {
+            var absent = false
             val bmp = try {
                 val bytes = fetchBytes(item.src).first
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -420,6 +428,9 @@ class GalleryActivity : Activity() {
                 var sample = 1
                 while (bounds.outWidth / (sample * 2) >= 480) sample *= 2
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+            } catch (e: Web.NotFound) {
+                absent = true
+                null
             } catch (e: Exception) {
                 null
             }
@@ -427,7 +438,12 @@ class GalleryActivity : Activity() {
             main.post {
                 if (t != token) return@post
                 if (bmp != null) iv.setImageBitmap(bmp)
-                else label.text = label.text.toString() + "\n⚠ 이미지를 못 불러왔어요 (눌러서 주소 복사)"
+                else if (absent) {
+                    // The original never had this combination: hide it.
+                    box.visibility = View.GONE
+                    absentCount++
+                    info.text = info.text.toString().substringBefore("\n") + "\n원본에 없는 조합 ${absentCount}개는 숨겼어요"
+                } else label.text = label.text.toString() + "\n⚠ 이미지를 못 불러왔어요 (눌러서 주소 복사)"
             }
         }
     }
@@ -439,17 +455,45 @@ class GalleryActivity : Activity() {
             val type = when (ext) { "jpg", "jpeg" -> "image/jpeg"; "mp4" -> "video/mp4"; "img" -> null; else -> "image/$ext" }
             return f.readBytes() to type
         }
-        val c = URL(src).openConnection() as HttpURLConnection
-        c.connectTimeout = 15000
-        c.readTimeout = 30000
-        c.setRequestProperty("User-Agent", Web.userAgent(this))
-        c.setRequestProperty("Referer", pageUrl)
-        Web.cookiesFor(src)?.let { if (it.isNotBlank()) c.setRequestProperty("Cookie", it) }
-        if (c.responseCode >= 400) throw Exception("HTTP ${c.responseCode}")
-        val type = c.contentType
-        val bytes = c.inputStream.use { it.readBytes() }
-        c.disconnect()
-        return bytes to type
+        // Image servers (r2.dev etc.) refuse bursts of requests: wait and retry instead of giving up.
+        var wait = 1500L
+        var last: Exception = Exception("failed")
+        repeat(6) {
+            try {
+                val conn = URL(src).openConnection() as HttpURLConnection
+                conn.connectTimeout = 15000
+                conn.readTimeout = 30000
+                conn.setRequestProperty("User-Agent", Web.userAgent(this))
+                conn.setRequestProperty("Referer", pageUrl)
+                Web.cookiesFor(src)?.let { if (it.isNotBlank()) conn.setRequestProperty("Cookie", it) }
+                val code = conn.responseCode
+                when {
+                    code == 404 || code == 410 -> { conn.disconnect(); throw Web.NotFound(code) }
+                    code == 429 || code >= 500 || code == 403 -> {
+                        val ra = conn.getHeaderField("Retry-After")?.toLongOrNull()
+                        conn.disconnect()
+                        last = Exception("HTTP $code")
+                        Thread.sleep(if (ra != null) (ra * 1000).coerceAtMost(30000) else wait)
+                        wait = (wait * 2).coerceAtMost(20000)
+                        return@repeat
+                    }
+                    code >= 400 -> { conn.disconnect(); throw Exception("HTTP $code") }
+                }
+                val type = conn.contentType
+                val bytes = conn.inputStream.use { it.readBytes() }
+                conn.disconnect()
+                return bytes to type
+            } catch (e: Web.NotFound) {
+                throw e
+            } catch (e: InterruptedException) {
+                throw e
+            } catch (e: java.io.IOException) {
+                last = e
+                Thread.sleep(wait)
+                wait = (wait * 2).coerceAtMost(20000)
+            }
+        }
+        throw last
     }
 
     private fun options(i: Int, item: Item) {
@@ -535,6 +579,11 @@ class GalleryActivity : Activity() {
         promptStatus.text = "📦 보관함 · ${e.title.ifBlank { "프롬프트" }} (${e.prompt.length}자)"
         if (e.items.isEmpty()) { items = emptyList(); grid.removeAllViews(); info.text = "📦 보관함 · 이미지 없음" }
         else show(e.items, "📦 보관함")
+        if (e.failed > 0) {
+            retryBtn.text = "못 받은 이미지 ${e.failed}개 다시 받기"
+            retryBtn.setOnClickListener { retryArchive(e.id) }
+            retryBtn.visibility = View.VISIBLE
+        } else retryBtn.visibility = View.GONE
     }
 
     private fun archiveTitle(): String {
@@ -544,20 +593,61 @@ class GalleryActivity : Activity() {
     }
 
     private fun archive() {
-        if (savedMode) { toast("이미 보관함에 있는 글이에요"); return }
+        if (savedMode) { toast("이미 보관함에 있는 글이에요. 제목/카테고리는 보관함에서 바꿀 수 있어요"); return }
         if (prompt.isBlank() && items.isEmpty()) { toast("먼저 링크를 불러와 주세요"); return }
+        val old = Archive.findByUrl(this, pageUrl)
+        val titleBox = EditText(this).apply { hint = "제목"; setSingleLine(); setText(old?.title ?: archiveTitle()) }
+        val catBox = LibraryActivity.categoryField(this, old?.category ?: "")
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(TextView(this@GalleryActivity).apply { text = "제목" })
+            addView(titleBox)
+            addView(TextView(this@GalleryActivity).apply { text = "카테고리"; setPadding(0, dp(10), 0, 0) })
+            addView(catBox)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(if (old != null) "보관함에 다시 저장 (덮어쓰기)" else "보관하기")
+            .setMessage("프롬프트와 이미지 ${items.size}개를 폰에 저장해요")
+            .setView(col)
+            .setPositiveButton("저장") { _, _ ->
+                doArchive(titleBox.text.toString().trim().ifBlank { archiveTitle() }, catBox.text.toString().trim())
+            }
+            .setNegativeButton("취소", null)
+            .show()
+    }
+
+    private fun doArchive(title: String, category: String) {
         val list = items
-        val title = archiveTitle()
         val url = pageUrl
         val text = prompt
-        toast("보관 중… 이미지 ${list.size}개")
-        pool.execute {
-            val (ok, total) = Archive.save(this, url, title, text, list, { fetchBytes(it) }) { done, n ->
-                if (done % 5 == 0 || done == n) main.post { if (!savedMode) info.text = "보관 중… $done/$n" }
+        toast("보관 중… 이미지 ${list.size}개 (화면을 나가도 계속돼요)")
+        saver.execute {
+            val r = Archive.save(this, url, title, category, text, list, { fetchBytes(it) }) { done, n ->
+                if (done % 5 == 0 || done == n) main.post { if (!savedMode && url == pageUrl) info.text = "보관 중… $done/$n" }
             }
             main.post {
-                info.text = "📦 보관함에 저장했어요 · 이미지 $ok/$total"
-                toast(if (ok == total) "보관함에 저장했어요" else "저장했어요 (이미지 ${total - ok}개는 못 받았어요)")
+                val msg = buildString {
+                    append("📦 보관함에 저장했어요 · 이미지 ${r.ok}개")
+                    if (r.absent > 0) append(" · 원본에 없는 조합 ${r.absent}개 제외")
+                    if (r.failed > 0) append(" · ⚠ 못 받음 ${r.failed}개 (보관함에서 다시 받기)")
+                }
+                if (url == pageUrl) info.text = msg
+                toast(msg)
+            }
+        }
+    }
+
+    private fun retryArchive(id: String) {
+        retryBtn.visibility = View.GONE
+        toast("못 받은 이미지 다시 받는 중…")
+        saver.execute {
+            val r = Archive.retryFailed(this, id, { fetchBytes(it) }) { done, n ->
+                if (done % 5 == 0 || done == n) main.post { info.text = "다시 받는 중… $done/$n" }
+            }
+            main.post {
+                toast("새로 받음 ${r.ok}개" + (if (r.failed > 0) " · 아직 못 받음 ${r.failed}개" else ""))
+                openSaved(id)
             }
         }
     }
@@ -568,6 +658,7 @@ class GalleryActivity : Activity() {
         token++
         main.removeCallbacksAndMessages(null)
         pool.shutdownNow()
+        saver.shutdown()   // let a running 보관 finish
         web.destroy()
         super.onDestroy()
     }

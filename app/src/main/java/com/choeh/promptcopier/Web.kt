@@ -10,6 +10,9 @@ import androidx.webkit.WebViewFeature
 
 /** Makes the app's requests look like the phone's normal Chrome, so sites that block "in-app" browsers let us in. */
 object Web {
+    /** The server says this file does not exist (404/410): not worth retrying. */
+    class NotFound(code: Int) : Exception("HTTP $code")
+
     private var cachedUa: String? = null
 
     fun userAgent(c: Context): String {
