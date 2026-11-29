@@ -16,7 +16,7 @@ object PromptTrim {
     // "[캐릭터 정보]", "<character>", "【Character】" …
     private val START_RE2 = Regex("""^\s*[\[<【]\s*(캐릭터|character|char)""", RegexOption.IGNORE_CASE)
     // "출력 양식", "출력형식", "출력 코드", "Output format" …
-    private val END_RE = Regex("""(출력\s*(양식|형식|포맷|코드|템플릿)|output\s*(format|template))""", RegexOption.IGNORE_CASE)
+    private val END_RE = Regex("""(출력\s*(양식|형식|포맷|코드|템플릿)|이미지\s*(양식|형식|출력)|URL\s*(형식|양식)|output\s*(format|template))""", RegexOption.IGNORE_CASE)
     private val LINKISH = Regex("""(https?://|<\s*[a-z/!]|\{\{|```|\[img|!\[)""", RegexOption.IGNORE_CASE)
 
     // "01 기본", "A=평상복", "레제:REZE", "- 3) 화남" …
@@ -33,14 +33,15 @@ object PromptTrim {
     private fun extendOverCodeLists(lines: List<String>, from: Int): Int {
         var lastCode = from
         var blanks = 0
+        var prose = 0
         var i = from + 1
         while (i < lines.size) {
             val l = lines[i].trim()
             when {
-                l.isEmpty() -> { blanks++; if (blanks >= 3) break }
-                (CODE_LINE.containsMatchIn(l) || NAME_CODE_LINE.containsMatchIn(l)) && l.length <= 80 -> { lastCode = i; blanks = 0 }
-                l.length <= 20 -> blanks = 0          // a heading such as "이미지" or "## 상황코드"
-                else -> break                          // prose again: the list is over
+                l.isEmpty() -> { blanks++; if (blanks >= 4) break }
+                (CODE_LINE.containsMatchIn(l) || NAME_CODE_LINE.containsMatchIn(l)) && l.length <= 80 -> { lastCode = i; blanks = 0; prose = 0 }
+                l.length <= 20 -> blanks = 0                     // a heading such as "이미지" or "## 상황코드"
+                else -> { blanks = 0; prose++; if (prose > 4) break }  // a few rule sentences may sit between the link and the list
             }
             i++
         }

@@ -19,6 +19,12 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Parser tests (every post format seen so far)
+        run: |
+          curl -sSL -o /tmp/kotlinc.zip https://github.com/JetBrains/kotlin/releases/download/v1.9.24/kotlin-compiler-1.9.24.zip
+          unzip -q /tmp/kotlinc.zip -d /tmp
+          KOTLINC=/tmp/kotlinc/bin/kotlinc parser-tests/run.sh
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"

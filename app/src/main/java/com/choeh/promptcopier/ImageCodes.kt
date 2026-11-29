@@ -1,6 +1,5 @@
 package com.choeh.promptcopier
 
-import android.net.Uri
 
 /**
  * Finds the images a prompt's output format refers to, with their situation codes.
@@ -27,7 +26,7 @@ object ImageCodes {
 
     private const val MAX_ITEMS = 600
 
-    private val RAW_URL = Regex("""https?://[^\s"'`]+""")
+    private val RAW_URL = Regex("""https?://\S+""")
     private val PLACEHOLDER = Regex("""\{\{?[^{}/]{1,40}\}?\}|\[[^\[\]/]{1,40}]|<[^<>/]{1,40}>|%s|\$\{[^}]{1,40}\}""")
     private val IMAGE_EXT = Regex("""\.(png|jpe?g|gif|webp|avif|bmp)(\?|#|$)""", RegexOption.IGNORE_CASE)
     private val IMAGE_HOST = Regex(
@@ -95,10 +94,44 @@ object ImageCodes {
         return result.map { it ?: emptyList() }
     }
 
+    /** The code list written under [name] anywhere in the post: "감정: 웃음, 슬픔" or "##표정" with lines below. */
+    private fun findListNamed(lines: List<String>, name: String): List<Code>? {
+        val n = norm(name)
+        if (n.length < 2 || n.all { it.isDigit() }) return null
+        for ((i, line) in lines.withIndex()) {
+            val head = line.replace(Regex("""^[\s#*\-•·\[【<(]+"""), "")
+            if (!norm(head).startsWith(n)) continue
+            var k = 0
+            while (k < head.length && norm(head.substring(0, k)).length < n.length) k++
+            var after = head.substring(k)
+            after = after.replace(Regex("""^\s*(\([^)]*\))?\s*(코드|code)?\s*(목록|리스트|종류|list)?\s*(\([^)]*\))?\s*[\])】>」』*#]*\s*"""), "")
+            val rest = when {
+                after.isEmpty() -> ""
+                after[0] in ":：=" -> after.substring(1).trim()
+                else -> continue
+            }
+            if (rest.contains("http")) continue
+            val codes = LinkedHashMap<String, Code>()
+            if (rest.isNotEmpty()) parseCodeLine(rest).forEach { codes.putIfAbsent(it.code, it) }
+            readListBody(lines, i + 1, name, codes)
+            if (codes.isNotEmpty()) return codes.values.toList()
+        }
+        return null
+    }
+
     fun parse(text: String): Result {
         val lines = text.lines()
-        val lists = findNamedLists(lines)
-        val namedCodeSets = lists.values.map { l -> l.map { it.code }.toSet() }
+        val named = findNamedLists(lines)
+        val lookups = HashMap<String, List<Code>?>()
+        // Every list the post defines, looked up lazily by name (상황코드, 감정, 표정 …).
+        val lists = object : AbstractMap<String, List<Code>>() {
+            override val entries get() = named.entries
+            override fun get(key: String): List<Code>? =
+                named[key] ?: named.entries.firstOrNull { norm(it.key) == norm(key) }?.value
+                ?: lookups.getOrPut(norm(key)) { findListNamed(lines, key.trim('{', '}', '[', ']', '<', '>', '$', ' ', '\u0000')) }
+            override fun containsKey(key: String) = get(key) != null
+        }
+        val namedCodeSets = named.values.map { l -> l.map { it.code }.toSet() }
         val blocks = findBlocks(lines).filter { b -> b.codes.map { it.code }.toSet() !in namedCodeSets }
         val usedBlocks = HashSet<Int>()
         val items = LinkedHashMap<String, GalleryActivity.Item>()
@@ -139,7 +172,7 @@ object ImageCodes {
         }
         return combos.map { combo ->
             var url = tpl.url
-            tpl.slots.forEachIndexed { i, slot -> url = url.replace(slot, Uri.encode(combo[i].code)) }
+            tpl.slots.forEachIndexed { i, slot -> url = url.replace(slot, Pct.encode(combo[i].code)) }
             val codes = combo.joinToString("/") { it.code }
             val label = if (combo.all { it.desc.isBlank() }) codes
             else combo.joinToString(" / ") { it.desc.ifBlank { it.code } } + "  ($codes)"
@@ -150,7 +183,8 @@ object ImageCodes {
     private fun templateOf(url: String, lists: Map<String, List<Code>>): Template? {
         val path = url.substringAfter("://").substringAfter('/', "")
         if (path.isEmpty()) return null
-        val decodedPath = Uri.decode(path)
+        // Quotes and backticks are never part of a real link; writers use them to mark the slot: /NY/'상황코드'.webp
+        val decodedPath = Pct.decode(path).replace("'", "").replace("\"", "").replace("`", "")
         val base = url.substring(0, url.length - path.length)
 
         // Bracketed placeholders: {상황}, [code], <emotion> …
@@ -158,7 +192,7 @@ object ImageCodes {
         if (brackets.isNotEmpty()) {
             val names = brackets.map { ph ->
                 val inner = ph.trim('{', '}', '[', ']', '<', '>', '$', ' ')
-                lists.keys.firstOrNull { norm(it) == norm(inner) } ?: ph
+                if (enumeratedCodes(ph).isNotEmpty()) ph else lists.keys.firstOrNull { norm(it) == norm(inner) } ?: inner
             }
             return Template(base + decodedPath, brackets, names)
         }
@@ -173,7 +207,13 @@ object ImageCodes {
             .map { it.value }
             .filter { !NOT_A_LIST_NAME.containsMatchIn(it) }
             .toList()
-        if (found.isEmpty()) return null
+        if (found.isEmpty()) {
+            // A whole path piece that is the name of a list in the post: …/감정.webp with "감정: 웃음, 슬픔"
+            val pieces = decodedPath.split('/').map { it.substringBeforeLast('.') }
+            val namedPieces = pieces.filter { p -> p.length >= 2 && p.any { it in '가'..'힣' } && lists.containsKey(p) }
+            if (namedPieces.isEmpty()) return null
+            return Template(base + decodedPath, namedPieces, namedPieces)
+        }
         val names = found.map { n -> lists.keys.firstOrNull { norm(it) == norm(n) } ?: n }
         return Template(base + decodedPath, found, names)
     }
@@ -232,33 +272,40 @@ object ImageCodes {
                 val codes = LinkedHashMap<String, Code>()
                 if (rest.isNotEmpty()) parseCodeLine(rest).forEach { codes.putIfAbsent(it.code, it) }
 
-                // Lines right below the heading.
-                var j = i + 1
-                var taken = 0
-                var blanks = 0
-                while (j < lines.size && taken < 300) {
-                    val l = lines[j]
-                    if (l.isBlank()) {
-                        blanks++
-                        if (blanks >= 3 && (taken > 0 || codes.isNotEmpty())) break
-                        j++
-                        continue
-                    }
-                    blanks = 0
-                    if (l.contains("http")) break
-                    if (Regex("""^\s*(#|\[|【|<)""").containsMatchIn(l) && !BULLET.containsMatchIn(l)) break  // next heading
-                    val other = CODE_NAME.find(l)
-                    if (other != null && norm(other.value) != norm(name) && other.range.first <= 3) break
-                    val parsed = parseCodeLine(l.replace(BULLET, ""))
-                    if (parsed.isEmpty()) break
-                    parsed.forEach { codes.putIfAbsent(it.code, it) }
-                    taken++
-                    j++
-                }
+                readListBody(lines, i + 1, name, codes)
                 if (codes.isNotEmpty()) out[name] = codes.values.toList()
             }
         }
         return out
+    }
+
+    /** Reads the codes written on the lines below a list heading. */
+    private fun readListBody(lines: List<String>, from: Int, name: String, codes: LinkedHashMap<String, Code>) {
+        var j = from
+        var taken = 0
+        var blanks = 0
+        while (j < lines.size && taken < 300) {
+            val l = lines[j]
+            if (l.isBlank()) {
+                blanks++
+                if (blanks >= 3 && (taken > 0 || codes.isNotEmpty())) break
+                j++
+                continue
+            }
+            blanks = 0
+            if (l.contains("http")) break
+            if (Regex("""^\s*(#|\[|【|<)""").containsMatchIn(l) && !BULLET.containsMatchIn(l)) break  // next heading
+            val other = CODE_NAME.find(l)
+            if (other != null && parsePairs(l.replace(BULLET, "")) == null) {
+                if (norm(other.value) == norm(name)) { j++; continue }   // "상황코드(일반코드)" sub-heading
+                if (other.range.first <= 3) break                          // the next list starts
+            }
+            val parsed = parseCodeLine(l.replace(BULLET, ""))
+            if (parsed.isEmpty()) break
+            parsed.forEach { codes.putIfAbsent(it.code, it) }
+            taken++
+            j++
+        }
     }
 
     /** One line of a code list → its codes. */
@@ -311,14 +358,30 @@ object ImageCodes {
         return inner.split('|', ',').map { cleanCode(it) }.filter { it.isNotEmpty() }.map { Code(it, "") }
     }
 
-    private fun cleanUrl(u: String): String {
+    /**
+     * Cuts a link out of whatever surrounds it: ![](link)"대사", <img src="link">, 'link', `link`.
+     * Quotes inside the path that wrap a slot (/'상황코드'.webp) are kept for templateOf to read.
+     */
+    fun cleanUrl(u: String): String {
         var s = u
-        while (s.isNotEmpty() && s.last() in ").,;!>]}") {
-            val c = s.last()
-            val open = when (c) { ')' -> '('; ']' -> '['; '}' -> '{'; '>' -> '<'; else -> null }
-            if (open != null && s.count { it == open } >= s.count { it == c }) break
-            s = s.dropLast(1)
+        // Cut at a closing bracket that has no opening partner inside the link.
+        var depthParen = 0; var depthSq = 0; var depthCurly = 0; var depthAngle = 0
+        for ((i, ch) in s.withIndex()) {
+            when (ch) {
+                '(' -> depthParen++; ')' -> if (--depthParen < 0) { s = s.substring(0, i); break }
+                '[' -> depthSq++; ']' -> if (--depthSq < 0) { s = s.substring(0, i); break }
+                '{' -> depthCurly++; '}' -> if (--depthCurly < 0) { s = s.substring(0, i); break }
+                '<' -> depthAngle++; '>' -> if (--depthAngle < 0) { s = s.substring(0, i); break }
+            }
         }
+        // Cut at a quote that ends the link ("…png"> or "…png"/> or 'link' followed by nothing).
+        for ((i, ch) in s.withIndex()) {
+            if (ch == '"' || ch == '`' || ch == '\'') {
+                val rest = s.substring(i + 1)
+                if (rest.isEmpty() || rest[0] in "/>),; " || !rest.any { it.isLetterOrDigit() || it == '.' }) { s = s.substring(0, i); break }
+            }
+        }
+        while (s.isNotEmpty() && s.last() in ".,;!:*") s = s.dropLast(1)
         return s
     }
 
@@ -341,7 +404,7 @@ object ImageCodes {
                 return prev.trim(':', '：', '-', ' ', '[', ']', '#', '*')
             }
         }
-        return Uri.decode(url.substringBefore('?').substringAfterLast('/').substringBeforeLast('.'))
+        return Pct.decode(url.substringBefore('?').substringAfterLast('/').substringBeforeLast('.'))
     }
 
     private fun cleanCode(s: String): String {
@@ -349,5 +412,34 @@ object ImageCodes {
         // "smile(웃을 때)", "smile - 웃음", "smile: 웃음", "smile = 웃음" → "smile"
         t = t.split(Regex("""\s*[(（:：=]\s*|\s+[-–—]\s+""")).first().trim()
         return if (t.length in 1..30 && !t.contains(' ')) t else ""
+    }
+}
+
+/** Percent-encoding helpers that work the same on Android and in plain JVM tests. */
+object Pct {
+    fun decode(s: String): String {
+        if (!s.contains('%')) return s
+        val out = java.io.ByteArrayOutputStream()
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (c == '%' && i + 2 < s.length) {
+                val v = s.substring(i + 1, i + 3).toIntOrNull(16)
+                if (v != null) { out.write(v); i += 3; continue }
+            }
+            out.write(c.toString().toByteArray(Charsets.UTF_8))
+            i++
+        }
+        return String(out.toByteArray(), Charsets.UTF_8)
+    }
+
+    fun encode(s: String): String {
+        val sb = StringBuilder()
+        for (b in s.toByteArray(Charsets.UTF_8)) {
+            val ch = (b.toInt() and 0xff).toChar()
+            if (ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch in "-_.~") sb.append(ch)
+            else sb.append("%%%02X".format(b.toInt() and 0xff))
+        }
+        return sb.toString()
     }
 }
