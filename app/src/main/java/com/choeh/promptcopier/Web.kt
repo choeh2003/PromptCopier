@@ -97,26 +97,41 @@ object Web {
             return cached.readBytes() to (if (typeFile.exists()) typeFile.readText().ifBlank { null } else null)
         }
 
+        // Some image hosts refuse requests that say they come from another site (hotlink protection).
+        // Try as the post page first, then with no Referer (like a chat app), then as the image's own site.
+        val origin = try { URL(src).let { "${it.protocol}://${it.host}/" } } catch (e: Exception) { "" }
+        val referers = listOf(referer, "", origin).distinct()
+        var refIdx = 0
         var wait = 1000L
         var last: Exception = IOException("failed")
-        repeat(6) {
+        var attempts = 0
+        while (attempts < 8) {
+            attempts++
             try {
                 val conn = URL(src).openConnection() as HttpURLConnection
                 conn.connectTimeout = 15000
                 conn.readTimeout = 30000
                 conn.setRequestProperty("User-Agent", userAgent(c))
-                if (referer.isNotBlank()) conn.setRequestProperty("Referer", referer)
+                conn.setRequestProperty("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                val ref = referers[refIdx]
+                if (ref.isNotBlank()) conn.setRequestProperty("Referer", ref)
                 cookiesFor(src)?.let { if (it.isNotBlank()) conn.setRequestProperty("Cookie", it) }
                 val code = conn.responseCode
                 when {
                     code == 404 || code == 410 -> { conn.disconnect(); absent.add(src); throw NotFound(code) }
-                    code == 429 || code >= 500 || code == 403 -> {
+                    code == 401 || code == 403 -> {
+                        conn.disconnect()
+                        last = IOException("HTTP $code (이미지 서버가 접근을 막음)")
+                        if (refIdx + 1 < referers.size) { refIdx++; continue }   // try the next way right away
+                        throw last
+                    }
+                    code == 429 || code >= 500 -> {
                         val ra = conn.getHeaderField("Retry-After")?.toLongOrNull()
                         conn.disconnect()
                         last = IOException("HTTP $code")
                         Thread.sleep(if (ra != null) (ra * 1000).coerceAtMost(30000) else wait)
                         wait = (wait * 2).coerceAtMost(15000)
-                        return@repeat
+                        continue
                     }
                     code >= 400 -> { conn.disconnect(); throw IOException("HTTP $code") }
                 }
@@ -134,6 +149,7 @@ object Web {
             } catch (e: InterruptedException) {
                 throw e
             } catch (e: IOException) {
+                if (e === last && e.message?.contains("막음") == true) throw e
                 last = e
                 Thread.sleep(wait)
                 wait = (wait * 2).coerceAtMost(15000)

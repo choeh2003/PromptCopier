@@ -435,10 +435,12 @@ class GalleryActivity : Activity() {
         val t = token
         pool.execute {
             var absent = false
+            var err: String? = null
             val bmp = try {
                 val bytes = fetchBytes(item.src).first
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                if (bounds.outWidth <= 0) throw java.io.IOException("이미지가 아닌 응답")
                 var sample = 1
                 while (bounds.outWidth / (sample * 2) >= 480) sample *= 2
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
@@ -446,6 +448,7 @@ class GalleryActivity : Activity() {
                 absent = true
                 null
             } catch (e: Exception) {
+                err = e.message?.take(40)
                 null
             }
             if (bmp != null) cache.put(item.src, bmp)
@@ -457,7 +460,7 @@ class GalleryActivity : Activity() {
                     box.visibility = View.GONE
                     absentCount++
                     info.text = info.text.toString().substringBefore("\n") + "\n원본에 없는 조합 ${absentCount}개는 숨겼어요"
-                } else label.text = label.text.toString() + "\n⚠ 이미지를 못 불러왔어요 (눌러서 주소 복사)"
+                } else label.text = label.text.toString() + "\n⚠ 못 불러왔어요" + (err?.let { " · $it" } ?: "")
             }
         }
     }
